@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!Caddyfile
+!.upstream/
+!.upstream/**
+.upstream/**/node_modules
+.upstream/.env
+.upstream/**/.env
+.upstream/**/.env.local
+.upstream/**/.alchemy

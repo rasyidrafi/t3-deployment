@@ -1,0 +1,13 @@
+:8080 {
+	root * /srv
+	encode zstd gzip
+	handle /assets/* {
+		file_server
+	}
+	handle {
+		rewrite /.well-known/apple-app-site-association /.well-known/apple-app-site-association.json
+		try_files {path} /index.html
+		header Cache-Control "no-cache"
+		file_server
+	}
+}

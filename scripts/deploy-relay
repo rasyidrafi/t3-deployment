@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [[ ! -f relay.env || ! -f .upstream/infra/relay/alchemy.run.ts ]]; then
+  echo 'Create relay.env from relay.env.example and run scripts/fetch-upstream.' >&2
+  exit 1
+fi
+
+environment_file="$PWD/relay.env"
+state_dir="$PWD/.relay-state"
+state_link=.upstream/infra/relay/.alchemy/state
+umask 077
+mkdir -p "$state_dir" "$(dirname "$state_link")"
+if [[ ! -e "$state_link" && ! -L "$state_link" ]]; then
+  ln -s "$state_dir" "$state_link"
+fi
+if [[ "$(readlink -f "$state_link")" != "$state_dir" ]]; then
+  echo 'The relay state path already exists. Move its state to .relay-state before deploying.' >&2
+  exit 1
+fi
+export ALCHEMY_TELEMETRY_DISABLED=1
+cd .upstream
+pnpm --filter 't3code-relay...' install --frozen-lockfile --ignore-scripts
+pnpm --filter t3code-relay run deploy --stage prod --env-file "$environment_file" "$@"

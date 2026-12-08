@@ -1,0 +1,9 @@
+.env
+.upstream/
+.upstream-fetch.*/
+relay.env
+tunnel.env
+.relay-state/
+.relay-db-password
+.relay-hyperdrive-access.json
+.relay-deploy.log

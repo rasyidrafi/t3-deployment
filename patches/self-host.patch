@@ -1,0 +1,245 @@
+--- a/infra/relay/alchemy.run.ts
++++ b/infra/relay/alchemy.run.ts
+@@ -6,7 +6,6 @@
+ import * as Drizzle from "@alchemy.run/drizzle";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+-import * as Planetscale from "@alchemy.run/planetscale";
+ 
+ import { PublishClientConfig, tokenDigest } from "./src/clientConfig.ts";
+ import * as RelayDb from "./src/db.ts";
+@@ -23,14 +22,12 @@
+       Axiom.providers(),
+       Cloudflare.providers(),
+       Drizzle.providers(),
+-      Planetscale.providers(),
+       PreviewTunnelSweepProvider(),
+     ),
+     state: Cloudflare.state(),
+   },
+   Effect.gen(function* () {
+     const { stage } = yield* Alchemy.Stack;
+-    const db = yield* RelayDb.PlanetscaleDatabase;
+     const hyperdrive = yield* RelayDb.RelayHyperdrive;
+     const managedEndpointZone = yield* ManagedEndpointZone.pipe(Effect.orDie);
+     const relayApiZone = yield* RelayApiZone.pipe(Effect.orDie);
+@@ -60,8 +57,6 @@
+     });
+ 
+     return {
+-      databaseName: db.database.name,
+-      databaseBranchName: db.branch?.name ?? "main",
+       hyperdriveName: hyperdrive.name,
+       workerName: api.workerName,
+       url: api.url,
+--- a/infra/relay/src/db.ts
++++ b/infra/relay/src/db.ts
+@@ -1,16 +1,10 @@
+ import type { PgClient } from "@effect/sql-pg/PgClient";
+ import * as Cloudflare from "@alchemy.run/cloudflare";
+-import * as Drizzle from "@alchemy.run/drizzle";
+-import * as Planetscale from "@alchemy.run/planetscale";
+-import * as Alchemy from "alchemy";
+-import * as Output from "alchemy/Output";
+-import * as RemovalPolicy from "alchemy/RemovalPolicy";
+ import type { EffectPgDatabase } from "drizzle-orm/effect-postgres";
++import * as Config from "effect/Config";
+ import * as Context from "effect/Context";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+-
+-import { relayDatabaseMode } from "./dbConfig.ts";
+ 
+ export class RelayDb extends Context.Service<
+   RelayDb,
+@@ -36,64 +30,7 @@
+   );
+ }
+ 
+-export const PlanetscaleDatabase = Effect.gen(function* () {
+-  const { stage } = yield* Alchemy.Stack;
+-  const schema = yield* Drizzle.Schema("RelaySchema", {
+-    schema: "./src/persistence/schema.ts",
+-    out: "./migrations/postgres",
+-    dialect: "postgres",
+-  });
+-
+-  const mode = relayDatabaseMode(stage);
+-  const database =
+-    mode === "shared-database"
+-      ? yield* Planetscale.PostgresDatabase("RelayPostgresDatabase", {
+-          name: "t3coderelay",
+-          region: { slug: "us-west" },
+-          clusterSize: "PS_320",
+-          migrations: { dir: schema.out, table: "relay_migrations" },
+-          replicas: 2,
+-        }).pipe(RemovalPolicy.retain())
+-      : yield* Planetscale.PostgresDatabase.ref("RelayPostgresDatabase", {
+-          stage: "prod",
+-        });
+-  const branch =
+-    mode === "stage-branch"
+-      ? yield* Planetscale.PostgresBranch("RelayPostgresBranch", {
+-          database,
+-          migrations: { dir: schema.out, table: "relay_migrations" },
+-        })
+-      : undefined;
+-
+-  const runtimeRole = yield* Planetscale.PostgresRole("RelayPostgresRuntimeRole", {
+-    database,
+-    ...(branch ? { branch } : {}),
+-    inheritedRoles: ["pg_read_all_data", "pg_write_all_data"],
+-  });
+-
+-  return { branch, database, runtimeRole };
++export const RelayHyperdrive = Effect.gen(function* () {
++  const hyperdriveId = yield* Config.NonEmptyString("RELAY_HYPERDRIVE_ID");
++  return Cloudflare.Hyperdrive.lookup("RelayHyperdrive", { hyperdriveId });
+ });
+-
+-// Created in the PlanetScale dashboard on prod's main branch; Alchemy has no resource for it.
+-// A dedicated bouncer runs off the primary node, so pooling no longer competes with Postgres for CPU.
+-const RELAY_DEDICATED_PGBOUNCER = "relay";
+-
+-export const RelayHyperdrive = Effect.gen(function* () {
+-  const { stage } = yield* Alchemy.Stack;
+-  const { runtimeRole } = yield* PlanetscaleDatabase;
+-  return yield* Cloudflare.Hyperdrive.Connection("RelayHyperdrive", {
+-    // Through PgBouncer: direct connections cap Hyperdrive at Postgres's max_connections (100).
+-    // PlanetScale routes `user|bouncer` on port 6432 to that dedicated bouncer.
+-    origin:
+-      relayDatabaseMode(stage) === "shared-database"
+-        ? Output.map(runtimeRole.pooledOrigin, (origin) => ({
+-            ...origin,
+-            user: `${origin.user}|${RELAY_DEDICATED_PGBOUNCER}`,
+-          }))
+-        : runtimeRole.pooledOrigin,
+-    caching: {
+-      disabled: true,
+-    },
+-    originConnectionLimit: 200,
+-  });
+-});
+--- a/infra/relay/src/environments/ManagedTunnelLimits.ts
++++ b/infra/relay/src/environments/ManagedTunnelLimits.ts
+@@ -113,7 +113,7 @@
+   }
+ >()("t3code-relay/environments/ManagedTunnelLimits") {}
+ 
+-const make = Effect.gen(function* () {
++const make = Effect.fn("make")(function* (unlimited: boolean) {
+   const db = yield* RelayDb.RelayDb;
+   const t3Chat = yield* T3ChatAccounts.T3ChatAccounts;
+ 
+@@ -146,7 +146,7 @@
+ 
+   return ManagedTunnelLimits.of({
+     getOverride: Effect.fn("relay.managed_tunnel_limits.get_override")(function* (input) {
+-      return yield* loadOverride(input.userId);
++      return (yield* loadOverride(input.userId)) ?? (unlimited ? -1 : null);
+     }),
+     withCapacity: Effect.fn("relay.managed_tunnel_limits.with_capacity")(function* <A, E, R>(
+       input: { readonly userId: string; readonly environmentId: string },
+@@ -170,6 +170,7 @@
+           );
+ 
+         const override = yield* loadOverride(input.userId);
++        if (unlimited && override === null) return yield* reserve;
+         const baseMaxTunnels = override ?? DEFAULT_MANAGED_TUNNEL_LIMIT;
+ 
+         const pendingCutoff = DateTime.formatIso(
+@@ -233,4 +234,7 @@
+   });
+ });
+ 
+-export const layer = Layer.effect(ManagedTunnelLimits, make);
++export const layerWithUnlimited = (unlimited: boolean) =>
++  Layer.effect(ManagedTunnelLimits, make(unlimited));
++
++export const layer = layerWithUnlimited(false);
+--- a/packages/contracts/src/relay.ts
++++ b/packages/contracts/src/relay.ts
+@@ -1040,6 +1040,7 @@
+   available: Schema.Boolean,
+   link: Schema.NullOr(RelayT3ChatLink),
+   // A manual cap that replaces the plan's; T3 Chat upgrades do not raise it.
++  // A value of -1 indicates an unlimited self-hosted relay.
+   maxTunnelsOverride: Schema.optionalKey(Schema.Number),
+ });
+ export type RelayT3ChatLinkResponse = typeof RelayT3ChatLinkResponse.Type;
+--- a/apps/web/src/cloud/managedRelayState.ts
++++ b/apps/web/src/cloud/managedRelayState.ts
+@@ -183,9 +183,10 @@
+ 
+ // Mirrors the relay's cap: a manual override is exact, otherwise the T3 Chat plan raises the default.
+ function managedTunnelCap(t3Chat: RelayT3ChatLinkResponse): {
+-  readonly limit: number;
++  readonly limit: number | null;
+   readonly upgrade: ManagedTunnelUpgrade;
+ } {
++  if (t3Chat.maxTunnelsOverride === -1) return { limit: null, upgrade: null };
+   if (t3Chat.maxTunnelsOverride !== undefined) {
+     return { limit: t3Chat.maxTunnelsOverride, upgrade: null };
+   }
+--- a/infra/relay/src/worker.ts
++++ b/infra/relay/src/worker.ts
+@@ -151,6 +151,9 @@
+     const randomApnsDeliveryJobSigningSecret = yield* ApnsDeliveryJobSigningSecret;
+     const observability = yield* RelayObservability;
+ 
++    const unlimitedTunnels = yield* Config.Boolean("RELAY_UNLIMITED_TUNNELS").pipe(
++      Config.withDefault(false),
++    );
+     const apnsEnabled = yield* Config.Boolean("APNS_ENABLED").pipe(Config.withDefault(true));
+     const apnsCredentials = apnsEnabled
+       ? {
+@@ -406,7 +409,7 @@
+           CloudflareApiPause.layer,
+           EnvironmentLinks.layer,
+           ManagedEndpointAllocations.layer,
+-          ManagedTunnelLimits.layer,
++          ManagedTunnelLimits.layerWithUnlimited(unlimitedTunnels),
+         ),
+       ),
+       Layer.provideMerge(Layer.mergeAll(LiveActivities.layer, T3ChatAccounts.layer)),
+--- a/infra/relay/src/environments/ManagedTunnelLimits.test.ts
++++ b/infra/relay/src/environments/ManagedTunnelLimits.test.ts
+@@ -101,6 +101,7 @@
+ const reserve = (
+   input: Omit<FakeDbInput, "otherSlots"> & {
+     readonly activeTunnels: number;
++    readonly unlimited?: boolean;
+     readonly plan: RelayT3ChatPlan | "lookup-fails";
+     readonly lookups?: Array<string>;
+   },
+@@ -110,7 +111,7 @@
+     return yield* limits.withCapacity({ userId: "user-1", environmentId: "env-new" }, Effect.void);
+   }).pipe(
+     Effect.provide(
+-      ManagedTunnelLimits.layer.pipe(
++      ManagedTunnelLimits.layerWithUnlimited(input.unlimited ?? false).pipe(
+         Layer.provide(
+           Layer.succeed(
+             RelayDb.RelayDb,
+@@ -144,6 +145,21 @@
+   );
+ 
+ describe("ManagedTunnelLimits", () => {
++  it.effect("allows reservations beyond the default capacity in unlimited mode", () =>
++    Effect.gen(function* () {
++      const lookups: Array<string> = [];
++      yield* reserve({ activeTunnels: 100, plan: "free", lookups, unlimited: true });
++      expect(lookups).toEqual([]);
++      const capped = yield* reserve({
++        activeTunnels: 100,
++        override: 2,
++        plan: "free",
++        unlimited: true,
++      }).pipe(Effect.result);
++      expect(capped._tag).toBe("Failure");
++    }),
++  );
++
+   it.effect("rejects concurrent reservations past the limit", () => {
+     const reserved: Array<string> = [];
+     const attempts = DEFAULT_MANAGED_TUNNEL_LIMIT + 2;

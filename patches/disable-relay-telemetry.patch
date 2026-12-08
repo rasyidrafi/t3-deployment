@@ -1,0 +1,448 @@
+diff --git a/infra/relay/alchemy.run.ts b/infra/relay/alchemy.run.ts
+index 4c19b14..87ef962 100644
+--- a/infra/relay/alchemy.run.ts
++++ b/infra/relay/alchemy.run.ts
+@@ -1,15 +1,11 @@
+ // @effect-diagnostics anyUnknownInErrorContext:off layerMergeAllWithDependencies:off - Alchemy provider helpers expose framework-owned any requirements.
+ import * as Alchemy from "alchemy";
+-import * as Output from "alchemy/Output";
+-import * as Axiom from "@alchemy.run/axiom";
+ import * as Cloudflare from "@alchemy.run/cloudflare";
+ import * as Drizzle from "@alchemy.run/drizzle";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+ 
+-import { PublishClientConfig, tokenDigest } from "./src/clientConfig.ts";
+ import * as RelayDb from "./src/db.ts";
+-import { MobileSourceMapsUploadCredentials, RelayObservability } from "./src/observability.ts";
+ import { isPreviewStage } from "./src/previewStages.ts";
+ import { PreviewTunnelSweep, PreviewTunnelSweepProvider } from "./src/previewTunnelSweep.ts";
+ import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./src/zone.ts";
+@@ -19,20 +15,17 @@ export default Alchemy.Stack(
+   "T3CodeRelay",
+   {
+     providers: Layer.mergeAll(
+-      Axiom.providers(),
+       Cloudflare.providers(),
+       Drizzle.providers(),
+       PreviewTunnelSweepProvider(),
+     ),
+-    state: Cloudflare.state(),
++    state: Alchemy.localState(),
+   },
+   Effect.gen(function* () {
+     const { stage } = yield* Alchemy.Stack;
+     const hyperdrive = yield* RelayDb.RelayHyperdrive;
+     const managedEndpointZone = yield* ManagedEndpointZone.pipe(Effect.orDie);
+     const relayApiZone = yield* RelayApiZone.pipe(Effect.orDie);
+-    const observability = yield* RelayObservability;
+-    const mobileSourceMapsUploadCredentials = yield* MobileSourceMapsUploadCredentials;
+     const api = yield* RelayWorker.Api;
+     if (isPreviewStage(stage)) {
+       const { managedEndpointZoneName } = yield* RelayDeploymentConfig;
+@@ -42,37 +35,12 @@ export default Alchemy.Stack(
+         workerName: api.workerName,
+       });
+     }
+-    yield* PublishClientConfig({
+-      url: api.url,
+-      mobileTracingUrl: observability.traces.otelTracesEndpoint,
+-      mobileTracingDataset: observability.traces.name,
+-      mobileTracingToken: observability.mobileIngestToken.token,
+-      clientTracingUrl: observability.traces.otelTracesEndpoint,
+-      clientTracingDataset: observability.traces.name,
+-      clientTracingToken: observability.clientIngestToken.token,
+-      tokenDigest: Output.map(
+-        Output.all(observability.mobileIngestToken.token, observability.clientIngestToken.token),
+-        tokenDigest,
+-      ),
+-    });
+-
+     return {
+       hyperdriveName: hyperdrive.name,
+       workerName: api.workerName,
+       url: api.url,
+       relayApiZoneId: relayApiZone.zoneId,
+       managedEndpointZoneId: managedEndpointZone.zoneId,
+-      mobileTracingUrl: observability.traces.otelTracesEndpoint,
+-      mobileTracingDataset: observability.traces.name,
+-      mobileTracingToken: observability.mobileIngestToken.token,
+-      clientTracingUrl: observability.traces.otelTracesEndpoint,
+-      clientTracingDataset: observability.traces.name,
+-      clientTracingToken: observability.clientIngestToken.token,
+-      mobileLogsDataset: observability.mobileLogs.name,
+-      mobileMetricsDataset: observability.mobileMetrics.name,
+-      mobileSourceMapsBucket: observability.mobileSourceMaps.bucketName,
+-      // The MOBILE_SOURCEMAPS_R2 secret for GitHub Actions and EAS Build.
+-      mobileSourceMapsUploadCredentials,
+     };
+   }).pipe(Effect.provide(RelayWorker.layer)),
+ );
+diff --git a/infra/relay/src/deploymentConfig.ts b/infra/relay/src/deploymentConfig.ts
+index a3d76b0..c62c113 100644
+--- a/infra/relay/src/deploymentConfig.ts
++++ b/infra/relay/src/deploymentConfig.ts
+@@ -6,14 +6,7 @@ const MANAGED_ENDPOINT_HASH_LENGTH = 16;
+ const MANAGED_ENDPOINT_TUNNEL_PREFIX = "t3coderelay-managedendpoint";
+ export const MANAGED_ENDPOINT_ZONE_OWNER_STAGE = "prod";
+ 
+-// Workers Logs bills per GB; keep a sample of console output and uncaught exceptions for
+-// crashes that never export a span. Invocation logs stay off: they record each request URL
+-// as received, and request URLs are recorded only by the relay's own spans, which apply
+-// route redaction before export to Axiom.
+-export const RELAY_WORKER_OBSERVABILITY = {
+-  enabled: true,
+-  logs: { enabled: true, invocationLogs: false, headSamplingRate: 0.01 },
+-} as const;
++export const RELAY_WORKER_OBSERVABILITY = { enabled: false } as const;
+ 
+ export class RelayPublicDomainLabelTooLongError extends Schema.TaggedError<RelayPublicDomainLabelTooLongError>()(
+   "RelayPublicDomainLabelTooLongError",
+diff --git a/infra/relay/src/observability.ts b/infra/relay/src/observability.ts
+index 5404829..14ea56b 100644
+--- a/infra/relay/src/observability.ts
++++ b/infra/relay/src/observability.ts
+@@ -1,156 +1,10 @@
+-// @effect-diagnostics nodeBuiltinImport:off - one sha256 inside a synchronous Output.map.
+-import * as NodeCrypto from "node:crypto";
+-
+-import * as Alchemy from "alchemy";
+-import * as Axiom from "@alchemy.run/axiom";
+-import * as Cloudflare from "@alchemy.run/cloudflare";
+-import * as Output from "alchemy/Output";
+ import * as Cause from "effect/Cause";
+ import * as Effect from "effect/Effect";
+ import * as Exit from "effect/Exit";
+ import * as Option from "effect/Option";
+-import * as Redacted from "effect/Redacted";
+ import * as Schema from "effect/Schema";
+ import * as Tracer from "effect/Tracer";
+ 
+-import { relayResourceNameForStage } from "./deploymentConfig.ts";
+-import { MobileMonitoring } from "./mobileTelemetry/monitoring.ts";
+-import { RelayMonitoring } from "./monitoring.ts";
+-
+-const relayRecentSpansQuery = (dataset: string) =>
+-  [
+-    `['${dataset}']`,
+-    `| where isnotnull(span_id) or isnotnull(trace_id)`,
+-    `| extend requestMethod = column_ifexists('attributes.http.request.method', ''), path = column_ifexists('attributes.url.path', ''), endpoint = column_ifexists('attributes.http.route', ''), statusCode = column_ifexists('attributes.http.response.status_code', 0), customAttributes = column_ifexists('attributes.custom', dynamic({}))`,
+-    `| extend userId = customAttributes['user']['id']`,
+-    `| project _time, name, trace_id, span_id, duration, requestMethod, path, statusCode, endpoint, userId`,
+-    `| order by _time desc`,
+-    `| limit 200`,
+-  ].join("\n");
+-
+-export const RelayObservability = Effect.gen(function* () {
+-  const { stage } = yield* Alchemy.Stack;
+-  const traces = yield* Axiom.Dataset("RelayTracesDataset", {
+-    name: relayResourceNameForStage("t3-code-relay-traces", stage),
+-    kind: "otel:traces:v1",
+-    description: "T3 Code relay Worker HTTP request spans.",
+-    // Spans carry user ids; this keeps them inside the 30 days we promise for deleting account data.
+-    retentionDays: 28,
+-    useRetentionPeriod: true,
+-  });
+-
+-  const workerIngestToken = yield* Axiom.ApiToken("RelayWorkerAxiomIngestToken", {
+-    name: relayResourceNameForStage("t3-code-relay-otel-ingest", stage),
+-    description: "Owned by Alchemy. Scoped OTLP ingest token for relay HTTP spans.",
+-    datasetCapabilities: Output.map(traces.name, (dataset) => ({
+-      [dataset]: { ingest: ["create" as const] },
+-    })),
+-  });
+-
+-  const mobileIngestToken = yield* Axiom.ApiToken("RelayMobileAxiomIngestToken", {
+-    name: relayResourceNameForStage("t3-code-mobile-otel-ingest", stage),
+-    description: "Owned by Alchemy. Scoped OTLP ingest token for T3 Code mobile spans.",
+-    datasetCapabilities: Output.map(traces.name, (dataset) => ({
+-      [dataset]: { ingest: ["create" as const] },
+-    })),
+-  });
+-
+-  const clientIngestToken = yield* Axiom.ApiToken("RelayClientAxiomIngestToken", {
+-    name: relayResourceNameForStage("t3-code-relay-client-otel-ingest", stage),
+-    description: "Owned by Alchemy. Scoped OTLP ingest token for first-party relay client spans.",
+-    datasetCapabilities: Output.map(traces.name, (dataset) => ({
+-      [dataset]: { ingest: ["create" as const] },
+-    })),
+-  });
+-
+-  // expo-observe data, forwarded by src/mobileTelemetry. Mobile spans share the traces dataset.
+-  const mobileLogs = yield* Axiom.Dataset("MobileLogsDataset", {
+-    name: relayResourceNameForStage("t3-code-mobile-logs", stage),
+-    kind: "otel:logs:v1",
+-    description: "T3 Code mobile app errors, crashes, and log events from expo-observe.",
+-    retentionDays: 30,
+-    useRetentionPeriod: true,
+-  });
+-  const mobileMetrics = yield* Axiom.Dataset("MobileMetricsDataset", {
+-    name: relayResourceNameForStage("t3-code-mobile-metrics", stage),
+-    kind: "otel:metrics:v1",
+-    description: "T3 Code mobile app startup and update metrics from expo-observe.",
+-    retentionDays: 30,
+-    useRetentionPeriod: true,
+-  });
+-  const mobileTelemetryIngestToken = yield* Axiom.ApiToken("MobileTelemetryAxiomIngestToken", {
+-    name: relayResourceNameForStage("t3-code-mobile-telemetry-ingest", stage),
+-    description: "Owned by Alchemy. Scoped ingest token the relay forwards mobile telemetry with.",
+-    datasetCapabilities: Output.map(
+-      Output.all(traces.name, mobileLogs.name, mobileMetrics.name),
+-      (datasets) =>
+-        Object.fromEntries(datasets.map((dataset) => [dataset, { ingest: ["create" as const] }])),
+-    ),
+-  });
+-
+-  const mobileSourceMaps = yield* Cloudflare.R2.Bucket("MobileSourceMapsBucket", {
+-    name: mobileSourceMapsBucketName(stage),
+-    // R2 refuses to delete a non-empty bucket, which would half tear down every non-prod stage.
+-    forceDestroy: stage !== "prod",
+-  });
+-
+-  yield* Axiom.View("RelayRecentSpansView", {
+-    name: relayResourceNameForStage("t3-code-relay-recent-spans", stage),
+-    description: "Recent relay HTTP request spans.",
+-    datasets: [traces.name],
+-    aplQuery: Output.map(traces.name, relayRecentSpansQuery),
+-  });
+-
+-  yield* RelayMonitoring(traces);
+-  yield* MobileMonitoring(mobileLogs, traces);
+-
+-  return {
+-    traces,
+-    workerIngestToken,
+-    mobileIngestToken,
+-    clientIngestToken,
+-    mobileLogs,
+-    mobileMetrics,
+-    mobileTelemetryIngestToken,
+-    mobileSourceMaps,
+-  } as const;
+-});
+-
+-const mobileSourceMapsBucketName = (stage: string) =>
+-  relayResourceNameForStage("t3-code-mobile-sourcemaps", stage);
+-
+-/**
+- * Write-only S3 credentials for the source maps bucket: the `MOBILE_SOURCEMAPS_R2` secret.
+- * R2's S3 access key id is the API token's id and the secret the SHA-256 of its value.
+- */
+-export const MobileSourceMapsUploadCredentials = Effect.gen(function* () {
+-  const { stage } = yield* Alchemy.Stack;
+-  const { accountId } = yield* yield* Cloudflare.CloudflareEnvironment;
+-  const bucketName = mobileSourceMapsBucketName(stage);
+-  const token = yield* Cloudflare.ApiToken.AccountApiToken("MobileSourceMapsUploadToken", {
+-    name: relayResourceNameForStage("t3-code-mobile-sourcemaps-upload", stage),
+-    policies: [
+-      {
+-        effect: "allow",
+-        permissionGroups: ["Workers R2 Storage Bucket Item Write"],
+-        resources: { [`com.cloudflare.edge.r2.bucket.${accountId}_default_${bucketName}`]: "*" },
+-      },
+-    ],
+-  });
+-  return Output.map(Output.all(token.tokenId, token.value), ([tokenId, value]) =>
+-    Redacted.make(
+-      JSON.stringify({
+-        endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+-        bucketName,
+-        accessKeyId: tokenId,
+-        secretAccessKey: NodeCrypto.createHash("sha256")
+-          .update(Redacted.value(value))
+-          .digest("hex"),
+-      }),
+-    ),
+-  );
+-});
+-
+ export const withSpanAttributes =
+   (attributes: Record<string, unknown>) =>
+   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+diff --git a/infra/relay/src/worker.ts b/infra/relay/src/worker.ts
+index 4e365fb..669bdc8 100644
+--- a/infra/relay/src/worker.ts
++++ b/infra/relay/src/worker.ts
+@@ -1,5 +1,4 @@
+ import * as Alchemy from "alchemy";
+-import * as Axiom from "@alchemy.run/axiom";
+ import * as Cloudflare from "@alchemy.run/cloudflare";
+ import * as Drizzle from "@alchemy.run/drizzle/Postgres";
+ import * as Config from "effect/Config";
+@@ -15,6 +14,7 @@ import * as Redacted from "effect/Redacted";
+ import * as Stream from "effect/Stream";
+ import * as Unify from "effect/Unify";
+ import * as Etag from "effect/http/Etag";
++import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ import * as HttpMiddleware from "effect/http/HttpMiddleware";
+ import * as HttpPlatform from "effect/http/HttpPlatform";
+ import * as HttpRouter from "effect/http/HttpRouter";
+@@ -35,7 +35,6 @@ import {
+   MANAGED_ENDPOINT_ZONE_OWNER_STAGE,
+   RELAY_WORKER_OBSERVABILITY,
+ } from "./deploymentConfig.ts";
+-import { RelayObservability } from "./observability.ts";
+ import * as Observability from "./observability.ts";
+ import * as DeliveryAttempts from "./agentActivity/DeliveryAttempts.ts";
+ import * as AgentActivityRows from "./agentActivity/AgentActivityRows.ts";
+@@ -82,7 +81,6 @@ import * as AccountEmails from "./accounts/AccountEmails.ts";
+ import * as HeldHooks from "./hooks/HeldHooks.ts";
+ import * as HookInbox from "./hooks/HookInbox.ts";
+ import * as HookInboxObject from "./hooks/HookInboxObject.ts";
+-import * as MobileTelemetry from "./mobileTelemetry/MobileTelemetry.ts";
+ 
+ const layerWebcrypto = Layer.mergeAll(
+   Digest.layerWebCrypto,
+@@ -130,10 +128,8 @@ export const layer = Api.make(
+         date: "2026-05-22",
+         flags: ["nodejs_compat"],
+       },
+-      // Requests run several Postgres queries in sequence. At the user's edge
+-      // each one paid the round trip to the database (~300 ms from JNB); next
+-      // to PlanetScale `us-west` the request pays that distance once.
+-      placement: { region: "aws:us-west-2" },
++      // Place the relay near the PostgreSQL tunnel connector.
++      placement: { region: "aws:ap-south-1" },
+       domain: relayPublicDomain,
+       observability: RELAY_WORKER_OBSERVABILITY,
+     })),
+@@ -149,7 +145,6 @@ export const layer = Api.make(
+     const relayApiZone = yield* RelayApiZone;
+     const managedEndpointZone = yield* ManagedEndpointZone;
+     const randomApnsDeliveryJobSigningSecret = yield* ApnsDeliveryJobSigningSecret;
+-    const observability = yield* RelayObservability;
+ 
+     const unlimitedTunnels = yield* Config.Boolean("RELAY_UNLIMITED_TUNNELS").pipe(
+       Config.withDefault(false),
+@@ -228,13 +223,6 @@ export const layer = Api.make(
+       },
+     });
+     const hookInboxes = yield* HookInboxObject.HookInboxObject;
+-    const mobileTelemetryRateLimit = yield* Cloudflare.RateLimit("MOBILE_TELEMETRY_RATE_LIMIT", {
+-      namespaceId: 1003,
+-      simple: {
+-        limit: MobileTelemetry.MOBILE_TELEMETRY_RATE_LIMIT.limit,
+-        period: MobileTelemetry.MOBILE_TELEMETRY_RATE_LIMIT.periodSeconds,
+-      },
+-    });
+     const hostRequestCreateRateLimit = yield* Cloudflare.RateLimit(
+       "HOST_REQUEST_CREATE_RATE_LIMIT",
+       {
+@@ -255,15 +243,6 @@ export const layer = Api.make(
+         },
+       },
+     );
+-    const mobileSourceMaps = yield* Cloudflare.R2.ReadBucket(observability.mobileSourceMaps);
+-    const mobileTelemetryToken = yield* observability.mobileTelemetryIngestToken.token;
+-    const mobileTracesUrl = yield* observability.traces.otelTracesEndpoint;
+-    const mobileTracesDataset = yield* observability.traces.name;
+-    const mobileLogsUrl = yield* observability.mobileLogs.otelLogsEndpoint;
+-    const mobileLogsDataset = yield* observability.mobileLogs.name;
+-    const mobileMetricsUrl = yield* observability.mobileMetrics.otelMetricsEndpoint;
+-    const mobileMetricsDataset = yield* observability.mobileMetrics.name;
+-
+     const alchemyRuntimeContext: Alchemy.BaseRuntimeContext = yield* Cloudflare.Worker;
+ 
+     // Every stage sends from the production subdomain; only production owns it.
+@@ -424,7 +403,7 @@ export const layer = Api.make(
+       Layer.provideMerge(layerWebcrypto),
+     );
+ 
+-    // Fails open: a limiter outage must not drop webhooks or app telemetry.
++    // Fails open: a limiter outage must not drop webhooks.
+     const allowWith =
+       (
+         limiter: typeof hookRateLimit,
+@@ -462,56 +441,6 @@ export const layer = Api.make(
+     );
+ 
+     // `fetch` rebuilds its layers per request; the source map cache must outlive one.
+-    const mobileSourceMapLookups = yield* MobileTelemetry.SourceMaps.pipe(
+-      Effect.provide(MobileTelemetry.layerSourceMaps),
+-      Effect.provideService(MobileTelemetry.SourceMapObjects, {
+-        get: (key) =>
+-          mobileSourceMaps.get(key).pipe(
+-            Effect.map((object) =>
+-              object === null
+-                ? undefined
+-                : {
+-                    size: object.size,
+-                    text: object.text().pipe(
+-                      Effect.provideService(Alchemy.RuntimeContext, alchemyRuntimeContext),
+-                      Effect.mapError(
+-                        (cause) => new MobileTelemetry.SourceMapObjectError({ key, cause }),
+-                      ),
+-                    ),
+-                  },
+-            ),
+-            Effect.provideService(Alchemy.RuntimeContext, alchemyRuntimeContext),
+-            Effect.mapError((cause) => new MobileTelemetry.SourceMapObjectError({ key, cause })),
+-          ),
+-      }),
+-    );
+-    const layerMobileTelemetry = MobileTelemetry.layer.pipe(
+-      Layer.provide(
+-        Layer.mergeAll(
+-          Layer.effect(
+-            MobileTelemetry.MobileTelemetrySettings,
+-            Effect.gen(function* () {
+-              return MobileTelemetry.MobileTelemetrySettings.of({
+-                axiomToken: yield* mobileTelemetryToken,
+-                destinations: {
+-                  traces: { url: yield* mobileTracesUrl, dataset: yield* mobileTracesDataset },
+-                  logs: { url: yield* mobileLogsUrl, dataset: yield* mobileLogsDataset },
+-                  metrics: { url: yield* mobileMetricsUrl, dataset: yield* mobileMetricsDataset },
+-                },
+-              });
+-            }),
+-          ),
+-          Layer.succeed(MobileTelemetry.MobileTelemetryRateLimiter, {
+-            allow: allowWith(
+-              mobileTelemetryRateLimit,
+-              "relay.mobile_telemetry.rate_limiter_failed_open",
+-            ),
+-          }),
+-          Layer.succeed(MobileTelemetry.SourceMaps, mobileSourceMapLookups),
+-        ),
+-      ),
+-    );
+-
+     const layerApp = Layer.mergeAll(
+       layerRelayApi.pipe(
+         Layer.provide(layerHostRequestRateLimiter),
+@@ -521,7 +450,9 @@ export const layer = Api.make(
+         Layer.provide(HookForwarder.layer),
+         Layer.provide(layerHookRateLimiter),
+       ),
+-      MobileTelemetry.layerApi.pipe(Layer.provide(layerMobileTelemetry)),
++      HttpApiBuilder.group(RelayApi, "mobileTelemetry", (handlers) =>
++        handlers.handleRaw("ingest", () => Effect.succeed(HttpServerResponse.empty({ status: 204 }))),
++      ),
+       AccountDeletion.layerApi,
+     ).pipe(
+       Layer.provideMerge(RelayHttpApi.layerClientAuth),
+@@ -670,24 +601,12 @@ export const layer = Api.make(
+         Layer.provideMerge(ManagedTunnelBinding.ManagedTunnelBinding),
+         Layer.provideMerge(Cloudflare.DNS.ReadWriteDnsHttp),
+         Layer.provideMerge(Cloudflare.Workers.RateLimitBinding),
+-        Layer.provideMerge(Cloudflare.R2.ReadBucketBinding),
+         Layer.provideMerge(Cloudflare.Email.SendBinding),
+         Layer.provideMerge(HookInboxObject.layer),
+         // Disable the duplicate runtime span; ours applies route/header/token redaction and rejects sender traceparent.
+         Layer.provideMerge(
+           Alchemy.Telemetry.layer(Layer.succeed(HttpMiddleware.TracerDisabledWhen)(() => true)),
+         ),
+-        Layer.provideMerge(
+-          Layer.unwrap(
+-            Effect.map(RelayObservability, (observability) =>
+-              Axiom.Telemetry({
+-                serviceName: "t3code-relay",
+-                token: observability.workerIngestToken,
+-                traces: observability.traces,
+-              }),
+-            ),
+-          ),
+-        ),
+       ),
+     ),
+   ),

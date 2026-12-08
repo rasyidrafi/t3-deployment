@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+shopt -s nullglob
+migrations=(.upstream/infra/relay/migrations/postgres/*/migration.sql)
+if (( ${#migrations[@]} == 0 )); then
+  echo 'Missing upstream relay migrations. Run scripts/fetch-upstream first.' >&2
+  exit 1
+fi
+
+{
+  cat <<'SQL'
+SELECT pg_advisory_lock(hashtext('t3-deployment:relay-migrations'));
+CREATE TABLE IF NOT EXISTS deployment_relay_migrations (
+  name text PRIMARY KEY,
+  applied_at timestamptz NOT NULL DEFAULT now()
+);
+SQL
+  for file in "${migrations[@]}"; do
+    name=$(basename "$(dirname "$file")")
+    [[ $name =~ ^[0-9]{14}_[a-zA-Z0-9_]+$ ]] || exit 1
+    cat <<SQL
+SELECT NOT EXISTS (SELECT FROM deployment_relay_migrations WHERE name = '$name') AS pending \\gset
+\\if :pending
+BEGIN;
+\\i /migrations/$name/migration.sql
+INSERT INTO deployment_relay_migrations (name) VALUES ('$name');
+COMMIT;
+\\endif
+SQL
+  done
+  cat <<'SQL'
+BEGIN;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'relay_runtime') THEN
+    CREATE ROLE relay_runtime NOLOGIN;
+  END IF;
+END $$;
+GRANT USAGE ON SCHEMA public TO relay_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO relay_runtime;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO relay_runtime;
+REVOKE ALL ON deployment_relay_migrations FROM relay_runtime;
+COMMIT;
+SQL
+} | docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U relay -d relay

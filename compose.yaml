@@ -1,0 +1,39 @@
+name: t3-deployment
+services:
+  web:
+    build:
+      context: .
+      args:
+        VITE_HOSTED_APP_URL: ${T3_WEB_URL:-http://localhost:5734}
+        VITE_T3CODE_RELAY_URL: ${T3_RELAY_URL:-}
+        VITE_CLERK_PUBLISHABLE_KEY: ${CLERK_PUBLISHABLE_KEY:-}
+        VITE_CLERK_JWT_TEMPLATE: ${CLERK_JWT_TEMPLATE:-t3-relay}
+        VITE_CLERK_CLI_OAUTH_CLIENT_ID: ${CLERK_CLI_OAUTH_CLIENT_ID:-}
+    ports:
+      - "127.0.0.1:${T3_WEB_PORT:-5734}:8080"
+    restart: unless-stopped
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_DB: relay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./.upstream/infra/relay/migrations/postgres:/migrations:ro
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U relay -d relay"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    profiles: [tunnel]
+    command: tunnel --no-autoupdate run
+    env_file:
+      - path: tunnel.env
+        required: false
+    restart: unless-stopped
+volumes:
+  postgres:
