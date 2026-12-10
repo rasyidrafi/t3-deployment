@@ -1,6 +1,6 @@
 .env
 .upstream/
-.upstream-fetch.*/
+.upstream-prepare.*/
 relay.env
 tunnel.env
 .relay-state/

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+source_dir=${T3CODE_SOURCE_DIR:-"$PWD/t3code"}
+if [[ ! -e "$source_dir/.git" ]]; then
+  echo 'The t3code submodule is not initialized. Run: git submodule update --init --recursive' >&2
+  exit 1
+fi
+revision=$(git -C "$source_dir" rev-parse HEAD) || {
+  echo "Cannot resolve t3code source revision in $source_dir." >&2
+  exit 1
+}
+if [[ -n "$(git -C "$source_dir" status --porcelain --untracked-files=all)" ]]; then
+  echo 'The t3code submodule must be clean and committed before preparing .upstream; update the submodule pointer deliberately.' >&2
+  exit 1
+fi
+if [[ -d .upstream ]]; then
+  echo 'Move the existing .upstream directory aside before preparing a fresh copy.' >&2
+  exit 1
+fi
+staging=$(mktemp -d .upstream-prepare.XXXXXX)
+trap 'rm -rf "$staging"' EXIT
+mkdir "$staging/source"
+git -C "$source_dir" archive "$revision" | tar -x -C "$staging/source"
+GIT_CEILING_DIRECTORIES="$PWD/$staging" git -C "$staging/source" apply --check < patches/self-host.patch
+GIT_CEILING_DIRECTORIES="$PWD/$staging" git -C "$staging/source" apply < patches/self-host.patch
+GIT_CEILING_DIRECTORIES="$PWD/$staging" git -C "$staging/source" apply --check < patches/disable-relay-telemetry.patch
+GIT_CEILING_DIRECTORIES="$PWD/$staging" git -C "$staging/source" apply < patches/disable-relay-telemetry.patch
+mv -T "$staging/source" .upstream
+echo "Prepared .upstream from t3code revision $revision"

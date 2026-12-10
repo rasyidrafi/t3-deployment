@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 shopt -s nullglob
 migrations=(.upstream/infra/relay/migrations/postgres/*/migration.sql)
 if (( ${#migrations[@]} == 0 )); then
-  echo 'Missing upstream relay migrations. Run scripts/fetch-upstream first.' >&2
+  echo 'Missing upstream relay migrations. Run scripts/prepare-upstream first.' >&2
   exit 1
 fi
 

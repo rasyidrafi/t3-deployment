@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [[ ! -f relay.env || ! -f .upstream/infra/relay/alchemy.run.ts ]]; then
-  echo 'Create relay.env from relay.env.example and run scripts/fetch-upstream.' >&2
+  echo 'Create relay.env from relay.env.example and run scripts/prepare-upstream.' >&2
   exit 1
 fi
 
