@@ -1,0 +1,43 @@
+--- a/infra/relay/src/worker.ts
++++ b/infra/relay/src/worker.ts
+@@ -70,5 +70,5 @@
+ import * as ManagedEndpointReaper from "./environments/ManagedEndpointReaper.ts";
+ import * as ManagedTunnelLimits from "./environments/ManagedTunnelLimits.ts";
+-import * as T3ChatAccounts from "./t3chat/T3ChatAccounts.ts";
++import { accountIds } from "./accountIds.ts";
+ import * as MobileRegistrations from "./agentActivity/MobileRegistrations.ts";
+ import * as HookForwarder from "./hooks/HookForwarder.ts";
+@@ -170,4 +170,7 @@
+     const clerkPublishableKey = yield* Config.String("CLERK_PUBLISHABLE_KEY");
+     const clerkJwtAudience = yield* Config.String("CLERK_JWT_AUDIENCE");
++    const accounts = accountIds(
++      yield* Config.String("RELAY_CLERK_ACCOUNT_IDS").pipe(Config.withDefault("")),
++    );
+     const clerkWebhookSigningSecret = Option.getOrUndefined(
+       Option.filter(
+@@ -324,5 +327,5 @@
+           Layer.provideMerge(EnvironmentLinker.layer),
+           Layer.provideMerge(
+-            Layer.mergeAll(HostRequests.layerStore, HostRequests.layerClerkAccountAddresses),
++            Layer.mergeAll(HostRequests.layerStore, accounts.directory),
+           ),
+         ),
+@@ -391,5 +394,5 @@
+         ),
+       ),
+-      Layer.provideMerge(Layer.mergeAll(LiveActivities.layer, T3ChatAccounts.layer)),
++      Layer.provideMerge(Layer.mergeAll(LiveActivities.layer, accounts.chat)),
+       Layer.provideMerge(DeliveryAttempts.layer),
+       Layer.provideMerge(RelayTokens.layer.pipe(Layer.provideMerge(CloudMintSigner.layer))),
+@@ -452,8 +455,8 @@
+         handlers.handleRaw("ingest", () => Effect.succeed(HttpServerResponse.empty({ status: 204 }))),
+       ),
+-      AccountDeletion.layerApi,
++      accounts.deletion,
+     ).pipe(
+-      Layer.provideMerge(RelayHttpApi.layerClientAuth),
+-      Layer.provideMerge(RelayHttpApi.layerDpopClientAuth),
++      Layer.provideMerge(accounts.bearer),
++      Layer.provideMerge(accounts.dpop),
+       Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
+       Layer.provide(layerRuntime),

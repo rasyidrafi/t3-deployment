@@ -1,0 +1,110 @@
+--- a/infra/relay/src/worker.ts
++++ b/infra/relay/src/worker.ts
+@@ -144,4 +144,7 @@
+     const randomApnsDeliveryJobSigningSecret = yield* ApnsDeliveryJobSigningSecret;
+ 
++    const unlimitedTunnels = yield* Config.Boolean("RELAY_UNLIMITED_TUNNELS").pipe(
++      Config.withDefault(false),
++    );
+     const apnsEnabled = yield* Config.Boolean("APNS_ENABLED").pipe(Config.withDefault(true));
+     const apnsCredentials = apnsEnabled
+@@ -385,5 +388,5 @@
+           EnvironmentLinks.layer,
+           ManagedEndpointAllocations.layer,
+-          ManagedTunnelLimits.layer,
++          ManagedTunnelLimits.layerWithUnlimited(unlimitedTunnels),
+         ),
+       ),
+--- a/infra/relay/src/environments/ManagedTunnelLimits.ts
++++ b/infra/relay/src/environments/ManagedTunnelLimits.ts
+@@ -114,5 +114,5 @@
+ >()("t3code-relay/environments/ManagedTunnelLimits") {}
+ 
+-const make = Effect.gen(function* () {
++const make = Effect.fn("make")(function* (unlimited: boolean) {
+   const db = yield* RelayDb.RelayDb;
+   const t3Chat = yield* T3ChatAccounts.T3ChatAccounts;
+@@ -147,5 +147,5 @@
+   return ManagedTunnelLimits.of({
+     getOverride: Effect.fn("relay.managed_tunnel_limits.get_override")(function* (input) {
+-      return yield* loadOverride(input.userId);
++      return (yield* loadOverride(input.userId)) ?? (unlimited ? -1 : null);
+     }),
+     withCapacity: Effect.fn("relay.managed_tunnel_limits.with_capacity")(function* <A, E, R>(
+@@ -171,4 +171,5 @@
+ 
+         const override = yield* loadOverride(input.userId);
++        if (unlimited && override === null) return yield* reserve;
+         const baseMaxTunnels = override ?? DEFAULT_MANAGED_TUNNEL_LIMIT;
+ 
+@@ -234,3 +235,6 @@
+ });
+ 
+-export const layer = Layer.effect(ManagedTunnelLimits, make);
++export const layerWithUnlimited = (unlimited: boolean) =>
++  Layer.effect(ManagedTunnelLimits, make(unlimited));
++
++export const layer = layerWithUnlimited(false);
+--- a/infra/relay/src/environments/ManagedTunnelLimits.test.ts
++++ b/infra/relay/src/environments/ManagedTunnelLimits.test.ts
+@@ -102,4 +102,5 @@
+   input: Omit<FakeDbInput, "otherSlots"> & {
+     readonly activeTunnels: number;
++    readonly unlimited?: boolean;
+     readonly plan: RelayT3ChatPlan | "lookup-fails";
+     readonly lookups?: Array<string>;
+@@ -111,5 +112,5 @@
+   }).pipe(
+     Effect.provide(
+-      ManagedTunnelLimits.layer.pipe(
++      ManagedTunnelLimits.layerWithUnlimited(input.unlimited ?? false).pipe(
+         Layer.provide(
+           Layer.succeed(
+@@ -123,5 +124,5 @@
+   );
+ 
+-const getOverride = (override?: number) =>
++const getOverride = (override?: number, unlimited = false) =>
+   Effect.gen(function* () {
+     const limits = yield* ManagedTunnelLimits.ManagedTunnelLimits;
+@@ -129,5 +130,5 @@
+   }).pipe(
+     Effect.provide(
+-      ManagedTunnelLimits.layer.pipe(
++      ManagedTunnelLimits.layerWithUnlimited(unlimited).pipe(
+         Layer.provide(
+           Layer.succeed(
+@@ -145,4 +146,21 @@
+ 
+ describe("ManagedTunnelLimits", () => {
++  it.effect("allows reservations beyond the default capacity in unlimited mode", () =>
++    Effect.gen(function* () {
++      expect(yield* getOverride(undefined, true)).toBe(-1);
++      expect(yield* getOverride(2, true)).toBe(2);
++      const lookups: Array<string> = [];
++      yield* reserve({ activeTunnels: 100, plan: "free", lookups, unlimited: true });
++      expect(lookups).toEqual([]);
++      const capped = yield* reserve({
++        activeTunnels: 100,
++        override: 2,
++        plan: "free",
++        unlimited: true,
++      }).pipe(Effect.result);
++      expect(capped._tag).toBe("Failure");
++    }),
++  );
++
+   it.effect("rejects concurrent reservations past the limit", () => {
+     const reserved: Array<string> = [];
+--- a/apps/web/src/cloud/managedRelayState.ts
++++ b/apps/web/src/cloud/managedRelayState.ts
+@@ -184,7 +184,8 @@
+ // Mirrors the relay's cap: a manual override is exact, otherwise the T3 Chat plan raises the default.
+ function managedTunnelCap(t3Chat: RelayT3ChatLinkResponse): {
+-  readonly limit: number;
++  readonly limit: number | null;
+   readonly upgrade: ManagedTunnelUpgrade;
+ } {
++  if (t3Chat.maxTunnelsOverride === -1) return { limit: null, upgrade: null };
+   if (t3Chat.maxTunnelsOverride !== undefined) {
+     return { limit: t3Chat.maxTunnelsOverride, upgrade: null };

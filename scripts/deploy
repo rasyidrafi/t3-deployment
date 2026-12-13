@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/lock.sh
+
+export T3_WEB_TAG=latest
+node scripts/production-config.mjs --preflight
+scripts/verify
+candidate=$(docker image inspect --format '{{.Id}}' t3-deployment-web:candidate)
+docker run --rm --entrypoint cat "$candidate" /srv/version.json | cmp - .upstream/.t3-source.json
+
+# Retain the database and Alchemy state as they were before this release.
+umask 077
+mkdir -p .relay-state/backups
+backup=$(mktemp -d ".relay-state/backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+echo "Saving pre-deployment backup in $backup"
+docker compose exec -T postgres pg_dump -Fc -U relay -d relay > "$backup/relay.dump"
+docker compose exec -T postgres pg_restore --list < "$backup/relay.dump" > /dev/null
+if [[ -d .relay-state/T3CodeRelay ]]; then cp -a .relay-state/T3CodeRelay "$backup/"; fi
+web=$(docker compose ps -q web)
+if [[ -n "$web" ]]; then
+  image=$(docker inspect --format '{{.Image}}' "$web")
+  docker image tag "$image" t3-deployment-web:rollback
+  docker exec "$web" cat /srv/version.json > "$backup/version.json" || true
+fi
+
+scripts/migrate-relay
+scripts/deploy-relay --yes --no-input
+docker image tag "$candidate" t3-deployment-web:latest
+docker compose up -d --no-deps --no-build web
+node scripts/production-config.mjs --write-client
+for attempt in {1..8}; do
+  if node scripts/production-config.mjs --smoke; then exit 0; fi
+  echo "Waiting for public endpoints (attempt $attempt of 8)." >&2
+  sleep 2
+done
+echo "Public health checks failed. Check the release before rolling back. Backup: $backup" >&2
+exit 1

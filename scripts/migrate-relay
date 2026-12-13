@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/lock.sh
 
 shopt -s nullglob
 migrations=(.upstream/infra/relay/migrations/postgres/*/migration.sql)
@@ -24,7 +25,10 @@ SQL
 SELECT NOT EXISTS (SELECT FROM deployment_relay_migrations WHERE name = '$name') AS pending \\gset
 \\if :pending
 BEGIN;
-\\i /migrations/$name/migration.sql
+SQL
+    cat "$file"
+    printf '\n'
+    cat <<SQL
 INSERT INTO deployment_relay_migrations (name) VALUES ('$name');
 COMMIT;
 \\endif

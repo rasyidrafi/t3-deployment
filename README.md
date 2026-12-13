@@ -2,51 +2,96 @@
 
 # t3-deployment
 
-T3 Code web and the relay’s PostgreSQL database run on this machine with Docker Compose. T3 Connect uses an upstream Cloudflare Worker with Hyperdrive, Clerk for Google sign-in, and Cloudflare Tunnel for managed environments. The `t3code` directory is a Git submodule pinning the exact upstream [pingdotgg/t3code](https://github.com/pingdotgg/t3code) source this deployment builds; the submodule pointer recorded in this repo is the source of truth. [scripts/prepare-upstream](scripts/prepare-upstream) archives the clean submodule `HEAD` into the generated, ignored `.upstream/` directory and applies the patches in [patches/](patches/) there, so the submodule checkout itself is never modified. The relay deploys without Axiom credentials and with Cloudflare Workers Logs disabled. Its mobile telemetry endpoint acknowledges submissions without storing or forwarding them.
+Self-hosted [T3 Code](https://github.com/pingdotgg/t3code) with public Google sign-in and unlimited managed tunnels. The clean `t3code` submodule pins the exact upstream commit. Deployment code, tests and local policy live in this repository.
 
-## Local setup
+## Update an existing deployment
 
-Requires Docker Compose, Bash, OpenSSL, Node.js 26.14.0 and pnpm 12.26.0. Node.js and pnpm on the host are used for Worker deployment. Clone recursively so the `t3code` submodule is present (`git clone --recursive https://github.com/rasyidrafi/t3-deployment.git`), or run `git submodule update --init --recursive` in an existing checkout.
+Run from the repository root on the deployment host. The default selects the highest stable `vX.Y.Z` tag, excluding prereleases.
 
 ```sh
-scripts/prepare-upstream
-(umask 077; printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" > .env)
-docker compose up -d --wait postgres
-scripts/migrate-relay
-docker compose up -d --build web
+scripts/sync-upstream && scripts/deploy
 ```
 
-## Updating the pinned t3code source
+Check the public version and sign in to T3 Connect. Once the release is healthy, record the new pin.
 
-The submodule pointer is the t3code version this deployment builds. To move it deliberately:
+```sh
+git add t3code
+git commit -m "Update T3 Code to $(git -C t3code describe --tags --always)"
+git push
+```
 
-1. In `t3code/`, fetch and check out the desired commit; keep the submodule clean.
-2. Move the existing generated `.upstream/` aside and run `scripts/prepare-upstream` to verify both patches still apply and to regenerate it from the new pin.
-3. Run `scripts/migrate-relay`, rebuild and redeploy the web app and, if the relay changed, `scripts/deploy-relay`.
-4. Commit the new submodule pointer in this repo (`git add t3code`).
+| Command | Effect |
+| --- | --- |
+| `scripts/sync-upstream --check main` | Fetch upstream main and test the patches in a temporary directory. Leave the checkout and generated tree unchanged. |
+| `scripts/sync-upstream main` | Switch to upstream main after the patches apply. |
+| `scripts/sync-upstream v0.1.16` | Select an exact release. |
+| `scripts/prepare-upstream` | Rebuild the ignored `.upstream/` tree from the current submodule HEAD. |
+| `scripts/verify` | Run deployment checks, typecheck and test the relay, migrate a disposable database twice, build the candidate web image and validate Caddy. No live credentials required. |
+| `scripts/deploy` | Verify the production Clerk instance and CLI settings, run `scripts/verify`, back up state, migrate PostgreSQL, deploy the Worker, switch the web image and check public endpoints. |
+| `node scripts/production-config.mjs --smoke` | Compare the live version and commit with the generated tree, then check Connect and relay database health. |
 
-Never edit the submodule in place for a production fix without committing that change in the t3code repo first, then bumping the pointer here. Set `T3CODE_SOURCE_DIR` to prepare `.upstream` from a different t3code checkout instead of the submodule.
+If a patch conflicts, the submodule stays on its prior revision. Fix the affected file in [patches](patches) and rerun the check. To discard a candidate pin before deployment, run `git submodule update --init t3code` and `scripts/prepare-upstream`. The first upgrade from a legacy checkout requires moving the old unmarked `.upstream/` aside once. Keep the private Alchemy state in `.relay-state/`.
 
-Only create `.env` on initial setup. The frontend is available at `http://localhost:5734`. PostgreSQL listens on the Compose network and stores data in the `postgres` volume. Run `scripts/migrate-relay` after updating upstream and before deploying the Worker. The script records applied migration names in PostgreSQL and serializes concurrent invocations.
+## What runs where
 
-## Public deployment
+| Component | Role |
+| --- | --- |
+| Caddy in Docker Compose | Serves the production web build at [t3.r45.qzz.io](https://t3.r45.qzz.io) and locally on `127.0.0.1:5734`. [Version metadata](https://t3.r45.qzz.io/version.json) includes the Git revision. |
+| PostgreSQL 17 in Docker Compose | Stores relay data in the `postgres` volume. Migrations use an advisory lock and record applied names. |
+| Cloudflare Tunnel (`cloudflared`) | Routes public HTTPS to Caddy and carries the private database connection for Hyperdrive. |
+| Cloudflare Worker and Hyperdrive | The [relay](https://relay.r45.qzz.io/health) connects to PostgreSQL through Hyperdrive. It provisions separate managed tunnels for linked machines under `prod-<digest>.r45.qzz.io`. |
+| Clerk Production and Google OAuth | Authenticate the web app and CLI. Registration is public. The web, relay and clients must agree on the production instance. |
 
-1. In Cloudflare, use the `r45.qzz.io` zone. Create a remotely managed tunnel connector on this host. Put its token in a private `tunnel.env` file as `TUNNEL_TOKEN`, then run `docker compose --profile tunnel up -d tunnel`. Route `t3.r45.qzz.io` to `http://web:8080` in that tunnel.
-2. Create a database route such as `pg-t3.r45.qzz.io` to `postgres:5432`. Set up the Access service-auth policy and Hyperdrive using Cloudflare’s [private database instructions](https://developers.cloudflare.com/hyperdrive/configuration/connect-to-private-database/). Disable Hyperdrive query caching. Set a password on the restricted database role and enable its login. Use database `relay` and user `relay_runtime` in Hyperdrive.
+`RELAY_UNLIMITED_TUNNELS=true` skips the default T3 Connect cap. An explicit per-account database override still takes precedence. The relay returns `maxTunnelsOverride: -1` for unlimited accounts, so the web app hides the capacity meter. Cloudflare service quotas still apply.
 
-   ```sh
-   docker compose exec postgres psql -X -U relay -d relay
-   ```
+The build archives the clean submodule and applies [relay infrastructure](patches/relay.patch), [unlimited tunnels](patches/unlimited.patch) and [Clerk migration](patches/clerk-migration.patch) in that order. [self-host](self-host) supplies the Alchemy entry point and identity adapter. The stack keeps the existing Hyperdrive and Alchemy resource names, places the Worker in `aws:ap-south-1` and requires neither PlanetScale nor Axiom. Workers Logs are disabled. The mobile telemetry route returns 204 without forwarding or storing submissions. Public OAuth information pages are under [site](site).
 
-   ```text
-   \password relay_runtime
-   ALTER ROLE relay_runtime LOGIN;
-   \q
-   ```
+## Set up a new host
 
-3. Create a Clerk instance with Google sign-in for the web app and follow the pinned submodule's [T3 Connect setup](t3code/docs/operations/02_connect-setup.md). Create the `t3-relay` JWT template with audience `t3-code-relay`. Create the public CLI OAuth application with PKCE and enable Device Authorization Grant for linking over SSH.
-4. Copy `relay.env.example` to a private `relay.env`. Fill in the Hyperdrive configuration ID, Cloudflare credentials and Clerk keys. The deployment token needs permission to create account API tokens so Alchemy can issue a scoped runtime token. Run `scripts/deploy-relay`. Keep the private `.relay-state/` directory on the deployment host across upgrades so Alchemy can reuse its state. The Worker claims `relay.r45.qzz.io` and provisions managed machines under `prod-<digest>.r45.qzz.io`. The example disables Apple push until APNs credentials are supplied. Android push requires the upstream FCM settings.
-5. Add the public values from `.env.example` to `.env`, retaining the existing PostgreSQL password, then run `docker compose up -d --build web`. Client values are embedded at build time. Keep Clerk’s secret key and all provider tokens in their private files.
-6. On each machine, set `T3CODE_RELAY_URL=https://relay.r45.qzz.io`, `T3CODE_HOSTED_APP_URL=https://t3.r45.qzz.io`, `T3CODE_CLERK_PUBLISHABLE_KEY`, `T3CODE_CLERK_JWT_TEMPLATE=t3-relay`, and `T3CODE_CLERK_CLI_OAUTH_CLIENT_ID` in the T3 Code process environment. Run `t3 connect link` and confirm the machine appears when signed into the web app with the same Clerk account.
+Use Linux with Bash, Git, GNU coreutils, flock, OpenSSL, Docker Compose, Node.js 26.14.0 and pnpm 12.26.0. Initialize the submodule, then create the private configuration files **only on a fresh install**. Keep existing database passwords on upgrades.
 
-With `RELAY_UNLIMITED_TUNNELS=true`, the relay skips the default per-account cap for accounts without a database override. Cloudflare account limits still apply.
+```sh
+git submodule update --init --recursive
+umask 077
+sed "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 32)/" .env.example > .env
+cp relay.env.example relay.env
+scripts/prepare-upstream
+docker compose up -d --wait postgres
+scripts/migrate-relay
+docker compose exec postgres psql -X -U relay -d relay
+```
+
+In psql, set a separate password for the runtime role and enable login.
+
+```text
+\password relay_runtime
+ALTER ROLE relay_runtime LOGIN;
+\q
+```
+
+1. Put the Cloudflare Tunnel connector token in `tunnel.env` as `TUNNEL_TOKEN`. Run `docker compose --profile tunnel up -d tunnel`. Route the public app hostname to `http://web:8080` and the private database hostname to `postgres:5432`.
+2. Set up [Hyperdrive over Cloudflare Access](https://developers.cloudflare.com/hyperdrive/configuration/connect-to-private-database/) with a service-auth policy, database `relay`, user `relay_runtime` and query caching off. Set the Hyperdrive ID, zones and Cloudflare credentials in `relay.env`. Alchemy needs token creation permission for the scoped runtime token.
+3. Configure a **production** Clerk instance with verified DNS and certificates. Enable public sign-ups and Google sign-in with your published Google OAuth app. Review [the public pages](site) for your deployment and use `/about`, `/privacy` and `/terms` for branding. You can serve them before enabling login with `docker compose up -d --build web`.
+4. Follow [upstream Connect setup](t3code/docs/operations/02_connect-setup.md). Use the `t3-relay` JWT template with audience `t3-code-relay`. Create a public CLI OAuth client with PKCE, device grant, callback `http://127.0.0.1:34338/callback` and scopes `openid profile email offline_access`.
+5. Set the same live publishable key in `.env` and `relay.env`. Put the CLI client ID in `.env` and the Clerk secret **only** in `relay.env`. APNs and FCM are optional. Run `scripts/deploy`.
+
+The generated `.relay-state/connect.env` contains only public client settings. Export these in each T3 Code process environment, including its service launcher. For a new headless machine, run `t3 connect login --headless`, then `t3 connect link` and `t3 connect status`. Update installed machine runtimes separately with `t3 update` and restart their services when active work is complete.
+
+### Switching Clerk instances
+
+Leave `RELAY_CLERK_ACCOUNT_IDS` blank on a new install. Machine proofs contain the original account ID. To retain existing links after changing Clerk instances, verify ownership in both instances, including the stable Google provider subject and verified primary email. Never infer a match from email alone. Set the private mapping in `relay.env` as `user_Live:user_Original`, with commas between disjoint pairs. Keep the mapping across upgrades while the original links are in use.
+
+The relay translates the verified production identity for existing records and uses the live ID for Clerk lookups. Other users keep their normal IDs. Clients should sign in again with the production instance. Check the T3 Connect account list before relinking any machine.
+
+## Recovery
+
+Each deploy saves a PostgreSQL dump, any existing Alchemy stack state and the previous web version under `.relay-state/backups/`. Back up `.env`, `relay.env`, `tunnel.env` and `.relay-state/` privately off-host. Keep them out of Git. Preserve the production Worker signing keys when restoring state.
+
+For a web-only rollback to the previous image, run the following commands before another deploy replaces the rollback tag.
+
+```sh
+docker image tag t3-deployment-web:rollback t3-deployment-web:latest
+docker compose up -d --no-deps --no-build web
+```
+
+For a relay rollback, review database compatibility, select the previous pin and deploy the compatible Worker. Check `scripts/deploy-relay --dry-run --no-input` after preparing that pin. A web rollback leaves the Worker and database unchanged. Restore a database dump in isolation first, account for newer writes and follow [upstream account deletion recovery](t3code/docs/operations/02_connect-setup.md#account-deletion-webhook) before replacing live data.

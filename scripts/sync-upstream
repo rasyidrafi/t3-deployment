@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/lock.sh
+
+mode=--switch
+if [[ ${1:-} == --check ]]; then mode=--check; shift; fi
+target=${1:-stable}
+if (( $# > 1 )) || [[ ! $target =~ ^(stable|main|v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+  echo 'Usage: scripts/sync-upstream [--check] [stable|main|vX.Y.Z]' >&2
+  exit 2
+fi
+source_dir=${T3CODE_SOURCE_DIR:-"$PWD/t3code"}
+if [[ ! -e "$source_dir/.git" ]]; then
+  echo 'Run git submodule update --init --recursive first.' >&2
+  exit 1
+fi
+if [[ $target == stable ]]; then
+  target=$(git -C "$source_dir" ls-remote --refs --tags origin 'v*' |
+    sed -nE 's|^.*refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$|\1|p' | LC_ALL=C sort -V | tail -1)
+  [[ -n $target ]] || { echo 'No upstream release tags found.' >&2; exit 1; }
+fi
+if [[ $target == main ]]; then
+  ref=refs/remotes/origin/main
+  git -C "$source_dir" fetch --no-tags origin "refs/heads/main:$ref"
+else
+  ref="refs/tags/$target"
+  git -C "$source_dir" fetch --no-tags origin "$ref:$ref"
+fi
+echo "Validating $target"
+exec scripts/prepare-upstream "$mode" "$ref"

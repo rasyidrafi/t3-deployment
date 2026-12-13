@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy policy · T3 Connect</title>
+  <link rel="stylesheet" href="/connect.css">
+  <link rel="icon" href="/favicon.ico">
+</head>
+<body>
+  <header>
+    <a href="/about"><img width="30" height="30" src="/favicon-32x32.png" alt="">T3 Connect</a>
+    <a href="/">Open app</a>
+  </header>
+  <main>
+    <h1>Privacy policy</h1>
+    <p>This policy covers T3 Connect on t3.r45.qzz.io and its relay at relay.r45.qzz.io. The sign-in screen may identify the application as T3 Code Self Hosted.</p>
+    <h2>Google sign-in</h2>
+    <p>When you sign in with Google, Clerk receives your Google account identifier, email address and basic profile, including your name and profile picture. Clerk manages your identity and sessions. T3 Connect uses this information to recognize your account, display your profile and authorize access to your linked machines. It uses verified email addresses to match machine-link requests.</p>
+    <p>This deployment does not use Google profile information for advertising or sell it. You can disconnect Google in your <a href="https://myaccount.google.com/connections">Google Account settings</a>.</p>
+    <h2>Connections and storage</h2>
+    <p>The relay stores account identifiers, machine names, public keys, tunnel assignments and connection records in PostgreSQL. It also processes device information, activity and notification settings when those features are used. Your browser stores sign-in and connection state.</p>
+    <p>Cloudflare provides network routing, tunnels and the relay Worker. Regular project traffic travels through a tunnel to your machine. If you enable offline webhook delivery, the relay can hold webhook requests until delivery. Coding providers you connect process the information you send to them under their own terms.</p>
+    <h2>Retention and your choices</h2>
+    <p>Machine links remain until you remove them. The relay normally prunes revoked links after 30 days, subject to tunnel cleanup. Operational backups may retain earlier records. Removing a link does not erase the files on that machine. Revoking Google access does not delete your T3 Connect account.</p>
+    <p>To request access, correction or deletion of your account and relay records, contact the operator through the support email shown on the T3 Connect Google consent screen. Include your account email, never a password, sign-in code or token.</p>
+    <p>See also the privacy notices from <a href="https://clerk.com/legal/privacy">Clerk</a>, <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a> and <a href="https://policies.google.com/privacy">Google</a>.</p>
+  </main>
+  <footer>
+    <a href="/about">About</a>
+    <a href="/privacy">Privacy policy</a>
+    <a href="/terms">Terms of service</a>
+  </footer>
+</body>
+</html>

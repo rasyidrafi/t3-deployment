@@ -1,0 +1,224 @@
+--- a/infra/relay/src/worker.ts
++++ b/infra/relay/src/worker.ts
+@@ -1,4 +1,3 @@
+ import * as Alchemy from "alchemy";
+-import * as Axiom from "@alchemy.run/axiom";
+ import * as Cloudflare from "@alchemy.run/cloudflare";
+ import * as Drizzle from "@alchemy.run/drizzle/Postgres";
+@@ -16,4 +15,5 @@
+ import * as Unify from "effect/Unify";
+ import * as Etag from "effect/http/Etag";
++import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ import * as HttpMiddleware from "effect/http/HttpMiddleware";
+ import * as HttpPlatform from "effect/http/HttpPlatform";
+@@ -32,9 +32,5 @@
+ import * as RelayHttpApi from "./http/Api.ts";
+ import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
+-import {
+-  MANAGED_ENDPOINT_ZONE_OWNER_STAGE,
+-  RELAY_WORKER_OBSERVABILITY,
+-} from "./deploymentConfig.ts";
+-import { RelayObservability } from "./observability.ts";
++import { MANAGED_ENDPOINT_ZONE_OWNER_STAGE } from "./deploymentConfig.ts";
+ import * as Observability from "./observability.ts";
+ import * as DeliveryAttempts from "./agentActivity/DeliveryAttempts.ts";
+@@ -78,5 +74,4 @@
+ import * as HookForwarder from "./hooks/HookForwarder.ts";
+ import * as ManagedTunnelBinding from "./environments/ManagedTunnelBinding.ts";
+-import * as DatabaseHealth from "./databaseHealth.ts";
+ import * as AccountDeletion from "./accounts/AccountDeletion.ts";
+ import * as AccountEmails from "./accounts/AccountEmails.ts";
+@@ -84,5 +79,4 @@
+ import * as HookInbox from "./hooks/HookInbox.ts";
+ import * as HookInboxObject from "./hooks/HookInboxObject.ts";
+-import * as MobileTelemetry from "./mobileTelemetry/MobileTelemetry.ts";
+ 
+ const layerWebcrypto = Layer.mergeAll(
+@@ -132,10 +126,8 @@
+         flags: ["nodejs_compat"],
+       },
+-      // Requests run several Postgres queries in sequence. At the user's edge
+-      // each one paid the round trip to the database (~300 ms from JNB); next
+-      // to PlanetScale `us-west` the request pays that distance once.
+-      placement: { region: "aws:us-west-2" },
++      // Place the relay near the PostgreSQL tunnel connector.
++      placement: { region: "aws:ap-south-1" },
+       domain: relayPublicDomain,
+-      observability: RELAY_WORKER_OBSERVABILITY,
++      observability: { enabled: false },
+     })),
+     Effect.orDie,
+@@ -151,5 +143,4 @@
+     const managedEndpointZone = yield* ManagedEndpointZone;
+     const randomApnsDeliveryJobSigningSecret = yield* ApnsDeliveryJobSigningSecret;
+-    const observability = yield* RelayObservability;
+ 
+     const apnsEnabled = yield* Config.Boolean("APNS_ENABLED").pipe(Config.withDefault(true));
+@@ -194,5 +185,6 @@
+     const cloudMintPrivateKey = yield* cloudMintKeyPair.privateKey;
+     const cloudMintPublicKey = yield* cloudMintKeyPair.publicKey;
+-    const relayHyperdrive = yield* RelayDb.RelayHyperdrive;
++    const hyperdriveId = yield* Config.NonEmptyString("RELAY_HYPERDRIVE_ID");
++    const relayHyperdrive = Cloudflare.Hyperdrive.lookup("RelayHyperdrive", { hyperdriveId });
+     const hyperdrive = yield* Cloudflare.Hyperdrive.Connect(relayHyperdrive);
+     // Named statements collide behind Hyperdrive transaction pooling (Effect-TS/effect#8320); use unnamed statements.
+@@ -202,21 +194,4 @@
+ 
+     const managedEndpointTunnelBinding = yield* ManagedTunnelBinding.ManagedTunnel();
+-    const analyticsAccountId = yield* observability.analyticsToken.accountId;
+-    const analyticsTokenValue = yield* observability.analyticsToken.value;
+-    const hyperdriveId = yield* relayHyperdrive.hyperdriveId;
+-    const { database: planetscaleDatabase, branch: planetscaleBranch } =
+-      yield* RelayDb.PlanetscaleDatabase;
+-    const planetscaleOrganization = yield* planetscaleDatabase.organization;
+-    const planetscaleDatabaseName = yield* planetscaleDatabase.name;
+-    const planetscaleBranchName = planetscaleBranch
+-      ? yield* planetscaleBranch.name
+-      : yield* planetscaleDatabase.defaultBranch;
+-    // A read-only service token; stages without one skip the CPU reading.
+-    const planetscaleMetricsTokenId = yield* Config.option(
+-      Config.String("PLANETSCALE_METRICS_TOKEN_ID"),
+-    );
+-    const planetscaleMetricsToken = yield* Config.option(
+-      Config.Redacted("PLANETSCALE_METRICS_TOKEN"),
+-    );
+     // Keep Worker custom-domain reconciliation ordered after API zone provisioning.
+     yield* yield* relayApiZone.zoneId;
+@@ -245,11 +220,4 @@
+     });
+     const hookInboxes = yield* HookInboxObject.HookInboxObject;
+-    const mobileTelemetryRateLimit = yield* Cloudflare.RateLimit("MOBILE_TELEMETRY_RATE_LIMIT", {
+-      namespaceId: 1003,
+-      simple: {
+-        limit: MobileTelemetry.MOBILE_TELEMETRY_RATE_LIMIT.limit,
+-        period: MobileTelemetry.MOBILE_TELEMETRY_RATE_LIMIT.periodSeconds,
+-      },
+-    });
+     const hostRequestCreateRateLimit = yield* Cloudflare.RateLimit(
+       "HOST_REQUEST_CREATE_RATE_LIMIT",
+@@ -272,13 +240,4 @@
+       },
+     );
+-    const mobileSourceMaps = yield* Cloudflare.R2.ReadBucket(observability.mobileSourceMaps);
+-    const mobileTelemetryToken = yield* observability.mobileTelemetryIngestToken.token;
+-    const mobileTracesUrl = yield* observability.traces.otelTracesEndpoint;
+-    const mobileTracesDataset = yield* observability.traces.name;
+-    const mobileLogsUrl = yield* observability.mobileLogs.otelLogsEndpoint;
+-    const mobileLogsDataset = yield* observability.mobileLogs.name;
+-    const mobileMetricsUrl = yield* observability.mobileMetrics.otelMetricsEndpoint;
+-    const mobileMetricsDataset = yield* observability.mobileMetrics.name;
+-
+     const alchemyRuntimeContext: Alchemy.BaseRuntimeContext = yield* Cloudflare.Worker;
+ 
+@@ -478,55 +437,4 @@
+     );
+ 
+-    // `fetch` rebuilds its layers per request; the source map cache must outlive one.
+-    const mobileSourceMapLookups = yield* MobileTelemetry.SourceMaps.pipe(
+-      Effect.provide(MobileTelemetry.layerSourceMaps),
+-      Effect.provideService(MobileTelemetry.SourceMapObjects, {
+-        get: (key) =>
+-          mobileSourceMaps.get(key).pipe(
+-            Effect.map((object) =>
+-              object === null
+-                ? undefined
+-                : {
+-                    size: object.size,
+-                    text: object.text().pipe(
+-                      Effect.provideService(Alchemy.RuntimeContext, alchemyRuntimeContext),
+-                      Effect.mapError(
+-                        (cause) => new MobileTelemetry.SourceMapObjectError({ key, cause }),
+-                      ),
+-                    ),
+-                  },
+-            ),
+-            Effect.provideService(Alchemy.RuntimeContext, alchemyRuntimeContext),
+-            Effect.mapError((cause) => new MobileTelemetry.SourceMapObjectError({ key, cause })),
+-          ),
+-      }),
+-    );
+-    const layerMobileTelemetry = MobileTelemetry.layer.pipe(
+-      Layer.provide(
+-        Layer.mergeAll(
+-          Layer.effect(
+-            MobileTelemetry.MobileTelemetrySettings,
+-            Effect.gen(function* () {
+-              return MobileTelemetry.MobileTelemetrySettings.of({
+-                axiomToken: yield* mobileTelemetryToken,
+-                destinations: {
+-                  traces: { url: yield* mobileTracesUrl, dataset: yield* mobileTracesDataset },
+-                  logs: { url: yield* mobileLogsUrl, dataset: yield* mobileLogsDataset },
+-                  metrics: { url: yield* mobileMetricsUrl, dataset: yield* mobileMetricsDataset },
+-                },
+-              });
+-            }),
+-          ),
+-          Layer.succeed(MobileTelemetry.MobileTelemetryRateLimiter, {
+-            allow: allowWith(
+-              mobileTelemetryRateLimit,
+-              "relay.mobile_telemetry.rate_limiter_failed_open",
+-            ),
+-          }),
+-          Layer.succeed(MobileTelemetry.SourceMaps, mobileSourceMapLookups),
+-        ),
+-      ),
+-    );
+-
+     const layerApp = Layer.mergeAll(
+       layerRelayApi.pipe(
+@@ -538,5 +446,7 @@
+         Layer.provide(layerHookRateLimiter),
+       ),
+-      MobileTelemetry.layerApi.pipe(Layer.provide(layerMobileTelemetry)),
++      HttpApiBuilder.group(RelayApi, "mobileTelemetry", (handlers) =>
++        handlers.handleRaw("ingest", () => Effect.succeed(HttpServerResponse.empty({ status: 204 }))),
++      ),
+       AccountDeletion.layerApi,
+     ).pipe(
+@@ -637,24 +547,4 @@
+             ),
+           ),
+-          Effect.gen(function* () {
+-            const planetscale =
+-              Option.isSome(planetscaleMetricsTokenId) && Option.isSome(planetscaleMetricsToken)
+-                ? {
+-                    organization: yield* planetscaleOrganization,
+-                    database: yield* planetscaleDatabaseName,
+-                    branch: yield* planetscaleBranchName,
+-                    tokenId: planetscaleMetricsTokenId.value,
+-                    token: planetscaleMetricsToken.value,
+-                  }
+-                : undefined;
+-            yield* DatabaseHealth.sample({
+-              planetscale,
+-              hyperdrive: Effect.all({
+-                accountId: analyticsAccountId,
+-                apiToken: analyticsTokenValue,
+-                configId: hyperdriveId,
+-              }),
+-            });
+-          }).pipe(Effect.provideService(Alchemy.RuntimeContext, alchemyRuntimeContext)),
+           AgentActivityPublisher.AgentActivityPublisher.pipe(
+             Effect.flatMap((publisher) => publisher.endIdleLiveActivities),
+@@ -707,5 +597,4 @@
+         Layer.provideMerge(Cloudflare.DNS.ReadWriteDnsHttp),
+         Layer.provideMerge(Cloudflare.Workers.RateLimitBinding),
+-        Layer.provideMerge(Cloudflare.R2.ReadBucketBinding),
+         Layer.provideMerge(Cloudflare.Email.SendBinding),
+         Layer.provideMerge(HookInboxObject.layer),
+@@ -714,15 +603,4 @@
+           Alchemy.Telemetry.layer(Layer.succeed(HttpMiddleware.TracerDisabledWhen)(() => true)),
+         ),
+-        Layer.provideMerge(
+-          Layer.unwrap(
+-            Effect.map(RelayObservability, (observability) =>
+-              Axiom.Telemetry({
+-                serviceName: "t3code-relay",
+-                token: observability.workerIngestToken,
+-                traces: observability.traces,
+-              }),
+-            ),
+-          ),
+-        ),
+       ),
+     ),

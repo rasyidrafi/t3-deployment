@@ -8,3 +8,5 @@
 .upstream/**/.env
 .upstream/**/.env.local
 .upstream/**/.alchemy
+!site/
+!site/**

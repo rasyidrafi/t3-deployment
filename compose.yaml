@@ -1,6 +1,7 @@
 name: t3-deployment
 services:
   web:
+    image: t3-deployment-web:${T3_WEB_TAG:-latest}
     build:
       context: .
       args:
@@ -20,7 +21,6 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres:/var/lib/postgresql/data
-      - ./.upstream/infra/relay/migrations/postgres:/migrations:ro
     healthcheck:
       test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U relay -d relay"]
       interval: 5s

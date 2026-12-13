@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/lock.sh
+
+tests/deployment.sh
+scripts/prepare-upstream
+(
+  cd .upstream
+  pnpm --filter 't3code-relay...' --filter '@t3tools/monorepo' install --frozen-lockfile --ignore-scripts
+  pnpm exec effect-tsgo tsc -p infra/relay --noEmit
+  pnpm --filter t3code-relay test --maxWorkers=2
+)
+
+# Never require or use production credentials for the PostgreSQL test service.
+export POSTGRES_PASSWORD=unused
+(
+  COMPOSE_PROJECT_NAME="t3-verify-$(openssl rand -hex 8)"
+  POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+  export COMPOSE_PROJECT_NAME
+  trap 'docker compose down --volumes' EXIT
+  docker compose up -d --wait postgres
+  scripts/migrate-relay
+  scripts/migrate-relay
+  docker compose exec -T postgres psql -X -U relay -d relay -Atc \
+    'SELECT name FROM deployment_relay_migrations ORDER BY name' |
+    diff -u <(find .upstream/infra/relay/migrations/postgres -name migration.sql -printf '%h\n' |
+      sed 's|.*/||' | LC_ALL=C sort) -
+)
+
+# A build must not retag the running release or require real database credentials.
+export T3_WEB_TAG=candidate
+docker compose build web
+docker run --rm --entrypoint caddy t3-deployment-web:candidate validate --config /etc/caddy/Caddyfile
+docker run --rm --entrypoint cat t3-deployment-web:candidate /srv/version.json | cmp - .upstream/.t3-source.json
+echo "Verified web image, relay, and migrations."

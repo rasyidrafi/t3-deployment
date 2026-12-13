@@ -1,31 +1,71 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/lock.sh
 
 source_dir=${T3CODE_SOURCE_DIR:-"$PWD/t3code"}
+mode=${1:-prepare}
+case "$mode" in
+  prepare|--check|--switch) ;;
+  *) echo 'Usage: scripts/prepare-upstream [--check [revision]]' >&2; exit 2 ;;
+esac
+
 if [[ ! -e "$source_dir/.git" ]]; then
-  echo 'The t3code submodule is not initialized. Run: git submodule update --init --recursive' >&2
+  echo 'Run git submodule update --init --recursive first.' >&2
   exit 1
 fi
-revision=$(git -C "$source_dir" rev-parse HEAD) || {
-  echo "Cannot resolve t3code source revision in $source_dir." >&2
+dirty=$(git -C "$source_dir" status --porcelain --untracked-files=all)
+if [[ -n "$dirty" ]]; then
+  echo 'The t3code checkout has uncommitted changes. Commit or move them before preparing.' >&2
   exit 1
+fi
+revision=$(git -C "$source_dir" rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
+staging=$(mktemp -d "$PWD/.upstream-prepare.XXXXXX")
+cleanup() {
+  # An interrupted swap must not discard the last good tree.
+  if [[ -d "$staging/old" && ! -e .upstream ]]; then
+    mv -T "$staging/old" .upstream || return 1
+  fi
+  rm -rf "$staging"
 }
-if [[ -n "$(git -C "$source_dir" status --porcelain --untracked-files=all)" ]]; then
-  echo 'The t3code submodule must be clean and committed before preparing .upstream; update the submodule pointer deliberately.' >&2
-  exit 1
+trap cleanup EXIT
+tree="$staging/source"
+mkdir "$tree"
+git -C "$source_dir" archive "$revision" | tar -x -C "$tree"
+for patch in patches/relay.patch patches/unlimited.patch patches/clerk-migration.patch; do
+  echo "Checking $patch"
+  GIT_CEILING_DIRECTORIES="$staging" git -C "$tree" apply --whitespace=error < "$patch"
+done
+cp self-host/alchemy.run.ts "$tree/infra/relay/alchemy.run.ts"
+for overlay in self-host/relay/*.ts; do
+  dest="$tree/infra/relay/src/${overlay##*/}"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "Upstream now supplies ${overlay##*/}. Reconcile the self-hosted overlay first." >&2
+    exit 1
+  fi
+  cp "$overlay" "$dest"
+done
+
+# Upstream bumps its manifests after tagging. An archive has no Git metadata for Vite.
+tag=$(git -C "$source_dir" tag --points-at "$revision" | sed -nE '/^v[0-9]+\.[0-9]+\.[0-9]+$/p' | head -1)
+node --input-type=module - "$tree" "$revision" "${tag#v}" <<'JS'
+import { readFileSync, writeFileSync } from "node:fs";
+const [, , tree, revision, tag] = process.argv;
+const version = tag || JSON.parse(readFileSync(tree + "/apps/web/package.json", "utf8")).version;
+writeFileSync(tree + "/.t3-source.json", JSON.stringify({ revision, version }) + "\n");
+console.log("T3 Code", version, revision);
+JS
+
+if [[ "$mode" == --check ]]; then exit 0; fi
+if [[ -e .upstream || -L .upstream ]]; then
+  if [[ ! -f .upstream/.t3-source.json || -L .upstream ]]; then
+    echo 'Move the old unmarked .upstream directory aside once before upgrading.' >&2
+    exit 1
+  fi
 fi
-if [[ -d .upstream ]]; then
-  echo 'Move the existing .upstream directory aside before preparing a fresh copy.' >&2
-  exit 1
+if [[ "$mode" == --switch ]]; then
+  git -C "$source_dir" switch --detach "$revision"
 fi
-staging=$(mktemp -d .upstream-prepare.XXXXXX)
-trap 'rm -rf "$staging"' EXIT
-mkdir "$staging/source"
-git -C "$source_dir" archive "$revision" | tar -x -C "$staging/source"
-GIT_CEILING_DIRECTORIES="$PWD/$staging" git -C "$staging/source" apply --check < patches/self-host.patch
-GIT_CEILING_DIRECTORIES="$PWD/$staging" git -C "$staging/source" apply < patches/self-host.patch
-GIT_CEILING_DIRECTORIES="$PWD/$staging" git -C "$staging/source" apply --check < patches/disable-relay-telemetry.patch
-GIT_CEILING_DIRECTORIES="$PWD/$staging" git -C "$staging/source" apply < patches/disable-relay-telemetry.patch
-mv -T "$staging/source" .upstream
-echo "Prepared .upstream from t3code revision $revision"
+# Only replace a generated tree after all patches and overlays succeeded.
+if [[ -d .upstream ]]; then mv -T .upstream "$staging/old"; fi
+mv -T "$tree" .upstream

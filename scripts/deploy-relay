@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/lock.sh
 
 if [[ ! -f relay.env || ! -f .upstream/infra/relay/alchemy.run.ts ]]; then
   echo 'Create relay.env from relay.env.example and run scripts/prepare-upstream.' >&2
   exit 1
 fi
 
+node scripts/production-config.mjs
 environment_file="$PWD/relay.env"
 state_dir="$PWD/.relay-state"
 state_link=.upstream/infra/relay/.alchemy/state
@@ -21,5 +23,5 @@ if [[ "$(readlink -f "$state_link")" != "$state_dir" ]]; then
 fi
 export ALCHEMY_TELEMETRY_DISABLED=1
 cd .upstream
-pnpm --filter 't3code-relay...' install --frozen-lockfile --ignore-scripts
+pnpm --filter 't3code-relay...' --filter '@t3tools/monorepo' install --frozen-lockfile --ignore-scripts
 pnpm --filter t3code-relay run deploy --stage prod --env-file "$environment_file" "$@"
