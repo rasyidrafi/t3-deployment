@@ -51,7 +51,9 @@ tag=$(git -C "$source_dir" tag --points-at "$revision" | sed -nE '/^v[0-9]+\.[0-
 node --input-type=module - "$tree" "$revision" "${tag#v}" <<'JS'
 import { readFileSync, writeFileSync } from "node:fs";
 const [, , tree, revision, tag] = process.argv;
-const version = tag || JSON.parse(readFileSync(tree + "/apps/web/package.json", "utf8")).version;
+// Never advertise an untagged checkout as the stable CLI release in package.json.
+const manifest = JSON.parse(readFileSync(tree + "/apps/web/package.json", "utf8"));
+const version = tag || `${manifest.version}-source.g${revision.slice(0, 12)}`;
 writeFileSync(tree + "/.t3-source.json", JSON.stringify({ revision, version }) + "\n");
 console.log("T3 Code", version, revision);
 JS

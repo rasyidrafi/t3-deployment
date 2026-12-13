@@ -75,7 +75,9 @@ ALTER ROLE relay_runtime LOGIN;
 4. Follow [upstream Connect setup](t3code/docs/operations/02_connect-setup.md). Use the `t3-relay` JWT template with audience `t3-code-relay`. Create a public CLI OAuth client with PKCE, device grant, callback `http://127.0.0.1:34338/callback` and scopes `openid profile email offline_access`.
 5. Set the same live publishable key in `.env` and `relay.env`. Put the CLI client ID in `.env` and the Clerk secret **only** in `relay.env`. APNs and FCM are optional. Run `scripts/deploy`.
 
-The generated `.relay-state/connect.env` contains only public client settings. Export these in each T3 Code process environment, including its service launcher. For a new headless machine, run `t3 connect login --headless`, then `t3 connect link` and `t3 connect status`. Update installed machine runtimes separately with `t3 update` and restart their services when active work is complete.
+The generated `.relay-state/connect.env` contains only public client settings. Export these in each T3 Code process environment, including its service launcher. For a new headless machine, run `t3 connect login --headless`, then `t3 connect link` and `t3 connect status`.
+
+On Linux machines managed by [my-opencode](https://github.com/rasyidrafi/my-opencode), apply the dotfiles and run `mise run t3code:setup` and `mise run t3code:connect`. These tasks follow the stable release served at `/version.json`. Only exact upstream release tags publish a plain `X.Y.Z` version. An untagged checkout carries a `-source.g<commit>` suffix so clients cannot mistake its package manifest for a stable release. Deploying the web app does not restart linked machines.
 
 ### Switching Clerk instances
 

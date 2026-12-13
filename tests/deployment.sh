@@ -50,6 +50,7 @@ cmp before .upstream/.t3-source.json
 scripts/sync-upstream
 scripts/prepare-upstream
 [[ $(git -C t3code describe --tags --exact-match) == v1.0.10 ]]
+node -e 'require("node:assert/strict").equal(require("./.upstream/.t3-source.json").version, "1.0.10")'
 [[ $(cat .upstream/infra/relay/src/worker.ts) == clerk-migration ]]
 [[ -z $(git -C t3code status --porcelain) ]]
 cp .upstream/.t3-source.json before
@@ -60,6 +61,14 @@ reject scripts/sync-upstream v1.0.9
 grep -q 'uncommitted changes' output.log
 rm t3code/uncommitted
 cmp before .upstream/.t3-source.json
+echo original > origin/infra/relay/src/worker.ts
+git -C origin commit -qam compatible
+scripts/sync-upstream main
+node -e '
+  const { version, revision } = require("./.upstream/.t3-source.json");
+  require("node:assert/strict").equal(version, "1.0.0-source.g" + revision.slice(0, 12));
+'
+scripts/sync-upstream stable
 rm .upstream/.t3-source.json
 reject scripts/sync-upstream v1.0.9
 grep -q 'unmarked' output.log
