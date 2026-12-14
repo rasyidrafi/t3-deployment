@@ -1,0 +1,168 @@
+diff --git a/apps/web/public/manifest.webmanifest b/apps/web/public/manifest.webmanifest
+--- a/apps/web/public/manifest.webmanifest
++++ b/apps/web/public/manifest.webmanifest
+@@ -4,6 +4,7 @@
+   "short_name": "T3 Code",
+   "start_url": "/",
+   "scope": "/",
++  "display_override": ["window-controls-overlay"],
+   "display": "standalone",
+   "background_color": "#161616",
+   "theme_color": "#161616",
+diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
+--- a/apps/web/src/appInit.tsx
++++ b/apps/web/src/appInit.tsx
+@@ -286,8 +286,8 @@
+ 
+   if (isElectron) {
+     syncDocumentElectronPlatformClasses(navigator.platform);
+-    syncDocumentWindowControlsOverlayClass();
+   }
++  syncDocumentWindowControlsOverlayClass();
+ 
+   syncDocumentPinchZoomAttribute();
+   installDesktopPasteAsText(window.desktopBridge, window);
+diff --git a/apps/web/src/lib/windowControlsOverlay.ts b/apps/web/src/lib/windowControlsOverlay.ts
+--- a/apps/web/src/lib/windowControlsOverlay.ts
++++ b/apps/web/src/lib/windowControlsOverlay.ts
+@@ -67,6 +67,18 @@
+   return () => overlay?.removeEventListener("geometrychange", listener);
+ }
+ 
++function isWindowControlsOverlayVisible(): boolean {
++  return getWindowControlsOverlay()?.visible === true;
++}
++
++export function useWindowControlsOverlayVisible(): boolean {
++  return useSyncExternalStore(
++    onWindowControlsOverlayGeometryChange,
++    isWindowControlsOverlayVisible,
++    () => false,
++  );
++}
++
+ function getNativeTitlebarHeight(): number {
+   if (isElectron && isMacPlatform(navigator.platform)) return MACOS_TITLEBAR_HEIGHT;
+   const overlay = getWindowControlsOverlay();
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -190,6 +190,7 @@
+ } from "@t3tools/client-runtime/state/runtime";
+ import { AsyncResult } from "effect/reactivity";
+ import { isElectron } from "../env";
++import { useWindowControlsOverlayVisible } from "../lib/windowControlsOverlay";
+ import { useActiveThreadRef } from "../hooks/useActiveThreadRef";
+ import { composerRequiresModifier, formatAssistantCitationForComposer } from "../composer-logic";
+ import {
+@@ -582,6 +583,8 @@
+ }
+ 
+ export default function ChatView(props: ChatViewProps) {
++  const overlayVisible = useWindowControlsOverlayVisible();
++  const usesWindowTitleBar = isElectron || overlayVisible;
+   const gt = useGT();
+   const messages = useMessages();
+   const {
+@@ -4016,7 +4019,7 @@
+             data-chat-header
+             className={cn(
+               "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
+-              isElectron
++              usesWindowTitleBar
+                 ? cn(
+                     "drag-region flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center px-3 sm:px-5",
+                     reserveTitleBarControlInset &&
+@@ -4027,7 +4030,7 @@
+               COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+             )}
+           >
+-            {isElectron && rightPanelControlsAtRoot ? (
++            {usesWindowTitleBar && rightPanelControlsAtRoot ? (
+               <span
+                 aria-hidden
+                 className="pointer-events-none fixed top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] h-[var(--workspace-topbar-height)] w-28 [-webkit-app-region:no-drag]"
+diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/components/RightPanelTabs.tsx
+--- a/apps/web/src/components/RightPanelTabs.tsx
++++ b/apps/web/src/components/RightPanelTabs.tsx
+@@ -82,6 +82,7 @@
+ } from "react";
+ 
+ import { isElectron } from "~/env";
++import { useWindowControlsOverlayVisible } from "~/lib/windowControlsOverlay";
+ import type { DesktopPreviewOverlay } from "~/previewStateStore";
+ import { linkedThreadTitle } from "~/linkedThreadSurface";
+ import { isPreviewFileSurface, type RightPanelSurface } from "~/rightPanelStore";
+@@ -1297,7 +1298,8 @@
+   const gt = useGT();
+   const messages = useMessages();
+   const focusedSurface = props.surfaces.find((surface) => surface.id === props.activeSurfaceId);
+-  const ownsDesktopTitleBar = isElectron && props.mode === "inline";
++  const overlayVisible = useWindowControlsOverlayVisible();
++  const ownsDesktopTitleBar = (isElectron || overlayVisible) && props.mode === "inline";
+   const browserProfiles = useBrowserDefaults().profiles;
+   const { resolvedTheme } = useTheme();
+   const tabListRef = useRef<HTMLDivElement>(null);
+diff --git a/apps/web/src/components/WorkspacePageHeader.tsx b/apps/web/src/components/WorkspacePageHeader.tsx
+--- a/apps/web/src/components/WorkspacePageHeader.tsx
++++ b/apps/web/src/components/WorkspacePageHeader.tsx
+@@ -1,23 +1,27 @@
+ import type { ComponentPropsWithoutRef } from "react";
+ 
+ import { cn } from "../lib/utils";
++import { useWindowControlsOverlayVisible } from "../lib/windowControlsOverlay";
+ import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../workspaceTitlebar";
+ 
+ export function WorkspacePageHeader({
+   electron = false,
+-  reserveNativeControls = electron,
++  reserveNativeControls,
+   className,
+   ...props
+ }: ComponentPropsWithoutRef<"header"> & {
+   readonly electron?: boolean;
+   readonly reserveNativeControls?: boolean;
+ }) {
++  const overlayVisible = useWindowControlsOverlayVisible();
++  const usesWindowTitleBar = electron || overlayVisible;
++
+   return (
+     <header
+       className={cn(
+         "flex h-[var(--workspace-topbar-height)]! min-h-[var(--workspace-topbar-height)]! max-h-[var(--workspace-topbar-height)]! shrink-0 items-center gap-3 pl-(--workspace-gutter-start) pr-(--workspace-gutter-end) [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left,padding-right] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
+-        electron && "drag-region",
+-        reserveNativeControls && "wco:pr-(--workspace-native-controls-inset)",
++        usesWindowTitleBar && "drag-region",
++        (reserveNativeControls ?? usesWindowTitleBar) && "wco:pr-(--workspace-native-controls-inset)",
+         COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+         className,
+       )}
+diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
+--- a/apps/web/src/components/sidebar/SidebarChrome.tsx
++++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
+@@ -43,6 +43,7 @@
+ import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
+ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
+ import { observeResize } from "~/lib/observeResize";
++import { useWindowControlsOverlayVisible } from "~/lib/windowControlsOverlay";
+ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+ 
+ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
+@@ -50,6 +51,7 @@
+ }: {
+   isElectron: boolean;
+ }) {
++  const overlayVisible = useWindowControlsOverlayVisible();
+   const stageLabel = useEnvironmentStageLabel();
+   const environmentIdentificationMode = useEnvironmentIdentificationMode();
+   const gt = useGT();
+@@ -66,7 +68,8 @@
+     <div
+       className={cn(
+         "relative flex h-[var(--workspace-topbar-height)] shrink-0 flex-row items-center gap-2 pr-3",
+-        isElectron && "drag-region",
++        (isElectron || overlayVisible) && "drag-region",
++        !isElectron && overlayVisible && "md:pl-[env(titlebar-area-x,0px)]",
+       )}
+     >
+       {backdropVariant ? <SidebarStageBackdrop variant={backdropVariant} /> : null}
