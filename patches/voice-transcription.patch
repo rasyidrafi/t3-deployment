@@ -960,7 +960,7 @@ index f2e59f4..041a2df 100644
                    else if (chosen)
                      chooseAudioDestination({
                        kind: "environment",
-@@ -1725,6 +1735,31 @@ export function VoiceSettingsPanel() {
+@@ -1725,6 +1735,47 @@ export function VoiceSettingsPanel() {
              catalog={catalog}
            />
          ) : null}
@@ -968,6 +968,22 @@ index f2e59f4..041a2df 100644
 +          <SettingsRow
 +            {...setting("speech-streaming")}
 +            title={modeLabel}
++            description={
++              mode === "live"
++                ? gt`See a preview as you speak. The final text goes into your draft when you stop recording.`
++                : liveAvailable
++                  ? gt`Your speech is transcribed after you stop recording.`
++                  : !liveUnsupported
++                    ? gt`Checking whether live transcription is available…`
++                    : settings.speechTranslateToEnglish &&
++                        (destination.openAiRealtimeTranscription || model?.supportsTranslation)
++                      ? gt`Translation to English is available only after recording.`
++                      : destination.cloudProvider === "openai" || chosenUnsupported
++                        ? gt`Live transcription is unavailable on this server.`
++                        : model && model.state !== "missing-model"
++                          ? gt`${{ model: model.model }} only supports transcription after recording.`
++                          : gt`This option only supports transcription after recording.`
++            }
 +            control={
 +              <Select
 +                value={mode}
