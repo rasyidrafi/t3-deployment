@@ -634,7 +634,7 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
      inlineSetup: true,
      persistentDraft: questionAttachmentTarget
        ? questionVoicePersistentDraft
-@@ -2367,18 +2369,19 @@
+@@ -2367,17 +2369,17 @@
      // The chord is heard on the main window, so a pop-out's composer takes it only with focus.
      ...(backgroundThread || view !== window ? { targetRef: composerFormRef } : {}),
    });
@@ -655,80 +655,44 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
 -    speechInput.draftHadText &&
 +    floatDictationMeter &&
      (speechInput.state.phase === "recording" || speechInput.state.phase === "transcribing");
-+  const previewReplacesEditor = dictationLevelFloats && !speechInput.draftHadText;
    // The stack holds this form and the cards a parent renders above it, so the meter clears them all.
    const [dictationPillHost, setDictationPillHost] = useState<HTMLElement | null>(null);
-   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- finds the composer stack a parent renders, in the DOM
-@@ -4736,6 +4739,7 @@
-                 className={cn(
-                   "relative transition-opacity duration-150",
-                   composerSendHeld && "opacity-65",
-+                  previewReplacesEditor && "grid grid-cols-1",
-                 )}
-               >
-                 {previewFile ? (
-@@ -4751,15 +4755,25 @@
-                     // Reaches past the editor's inset to the footer's, so the row lines up with attach and send.
-                     className="pointer-events-none absolute inset-y-0 -inset-x-1 z-10 flex items-center sm:-inset-x-2"
-                   >
--                    <ComposerDictationLevel
-+                    <ComposerDictationPreview
-                       ownerKey={dictationOwnerKey}
--                      live={speechInput.state.phase === "recording"}
-+                      fallback={
-+                        <ComposerDictationLevel
-+                          ownerKey={dictationOwnerKey}
-+                          live={speechInput.state.phase === "recording"}
-+                        />
+@@ -4780,6 +4782,17 @@
+                           : undefined
+                       }
+                       editorRef={composerEditorRef}
++                      renderDictationPreview={
++                        dictationLevelFloats && settings.speechTranscriptionMode === "live"
++                          ? (editor) => (
++                              <ComposerDictationPreview
++                                editor={editor}
++                                ownerKey={dictationOwnerKey}
++                                language={settings.speechLanguage}
++                              />
++                            )
++                          : undefined
 +                      }
-                     />
-                   </div>
-                 ) : null}
-                 {/* The draft keeps its place and height under the level row; only its text hides.
-                     Opacity, not visibility: a hidden editor hands a thread switch's focus to Attach. */}
--                <div className={cn(dictationCoversDraft && "opacity-0")}>
-+                <div
-+                  className={cn(
-+                    dictationCoversDraft && "opacity-0",
-+                    previewReplacesEditor && "pointer-events-none col-start-1 row-start-1 opacity-0",
-+                  )}
-+                >
-                   <ComposerContextActionsContext value={composerContextActions}>
-                     <ComposerPromptEditor
-                       draftKey={composerDraftTargetKey}
-@@ -4857,6 +4871,11 @@
-                     />
-                   </ComposerContextActionsContext>
-                 </div>
-+                {dictationLevelFloats ? (
-+                  <div className={cn(previewReplacesEditor && "col-start-1 row-start-1 min-w-0")}>
-+                    <ComposerDictationPreview ownerKey={dictationOwnerKey} />
-+                  </div>
-+                ) : null}
-                 {showMobilePendingAnswerActions ? (
-                   <div
-                     data-chat-composer-mobile-pending-actions="true"
+                       richTextEnabled={settings.composerRichTextEnabled}
+                       literalText={isLiteralPendingAnswer}
+                       isPathQueryActive={isPathQueryActiveStable}
 diff --git a/apps/web/src/components/chat/ComposerSpeechButton.tsx b/apps/web/src/components/chat/ComposerSpeechButton.tsx
-index 1fd1bb3..5425f96 100644
 --- a/apps/web/src/components/chat/ComposerSpeechButton.tsx
 +++ b/apps/web/src/components/chat/ComposerSpeechButton.tsx
-@@ -2,7 +2,14 @@ import type { VoiceInputState } from "@t3tools/client-runtime/voice-input";
+@@ -1,8 +1,11 @@
+-import type { VoiceInputState } from "@t3tools/client-runtime/voice-input";
++import type { Editor } from "@tiptap/core";
++import { Plugin, PluginKey } from "@tiptap/pm/state";
++import { Decoration, DecorationSet } from "@tiptap/pm/view";
++import { resolveTranscriptCommit, type VoiceInputState } from "@t3tools/client-runtime/voice-input";
  import { speechModelDownloadPercent } from "@t3tools/shared/speech";
  import { msg, useGT, useMessages } from "gt-react";
  import { MicIcon, XIcon } from "lucide-react";
 -import { useEffect, useEffectEvent, type PointerEvent } from "react";
-+import {
-+  useEffect,
-+  useEffectEvent,
-+  useLayoutEffect,
-+  useRef,
-+  type PointerEvent,
-+  type ReactNode,
-+} from "react";
++import { useEffect, useEffectEvent, useLayoutEffect, useRef, type PointerEvent } from "react";
  
  import { VoiceInputErrorPill } from "./VoiceInputErrorPill";
  import { VoiceLevelLine } from "./VoiceLevelLine";
-@@ -14,6 +21,7 @@ import {
+@@ -14,6 +17,7 @@
    SILENT_LEVEL_HISTORY,
    useRetainedVoiceInputSession,
    useVoiceInputSessionActivity,
@@ -736,35 +700,77 @@ index 1fd1bb3..5425f96 100644
  } from "~/speech/voiceInputSession";
  import { Button } from "../ui/button";
  import { Spinner } from "../ui/spinner";
-@@ -268,6 +276,28 @@ export function ComposerDictationLevel(props: {
+@@ -266,6 +270,70 @@
+       )}
+     />
    );
- }
- 
-+export function ComposerDictationPreview(props: { ownerKey: string; fallback?: ReactNode }) {
-+  const session = useRetainedVoiceInputSession(useVoiceTranscriptionDestination());
-+  const preview = useVoiceInputSessionPreview(session, props.ownerKey);
-+  const transcript = useRef<HTMLDivElement>(null);
-+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows incoming speech within the preview
-+  useLayoutEffect(() => {
-+    const element = transcript.current;
-+    if (preview && element) element.scrollTop = element.scrollHeight;
-+  }, [preview]);
-+  if (!preview?.committed && !preview?.tentative) return props.fallback ?? null;
-+  return (
-+    <div
-+      ref={transcript}
-+      dir="auto"
-+      className="max-h-16 min-w-0 max-w-full overflow-y-auto break-words px-2 py-1 text-sm text-muted-foreground"
-+    >
-+      {preview.committed}
-+      {preview.tentative}
-+    </div>
-+  );
 +}
 +
++export function ComposerDictationPreview({
++  editor,
++  ownerKey,
++  language,
++}: {
++  editor: Editor;
++  ownerKey: string;
++  language: string;
++}) {
++  const session = useRetainedVoiceInputSession(useVoiceTranscriptionDestination());
++  const preview = useVoiceInputSessionPreview(session, ownerKey);
++  const text = preview ? preview.committed + preview.tentative : "";
++  const widget = useRef<HTMLSpanElement | null>(null);
++
++  // Keep the insertion point fixed while deltas arrive, without editing the draft or undo history.
++  useLayoutEffect(() => {
++    if (editor.isDestroyed) return;
++    const { from, to } = editor.state.selection;
++    const span = editor.view.dom.ownerDocument.createElement("span");
++    span.className = "dictation-preview text-muted-foreground";
++    widget.current = span;
++    const key = new PluginKey("dictationPreview");
++    editor.registerPlugin(
++      new Plugin({
++        key,
++        props: {
++          decorations: ({ doc }) =>
++            DecorationSet.create(doc, [
++              Decoration.widget(from, span, { side: -1 }),
++              ...(to > from ? [Decoration.inline(from, to, { class: "dictation-selection" })] : []),
++            ]),
++        },
++      }),
++    );
++    return () => {
++      widget.current = null;
++      editor.unregisterPlugin(key);
++    };
++  }, [editor, ownerKey]);
++
++  // Match the final transcript's word boundaries using the text next to the widget.
++  useLayoutEffect(() => {
++    const span = widget.current;
++    if (!span || editor.isDestroyed) return;
++    const { $from, $to } = editor.state.selection;
++    const left = $from.parent.textBetween(0, $from.parentOffset, "", " ");
++    const right = $to.parent.textBetween($to.parentOffset, $to.parent.content.size, "", " ");
++    const selected = $from.pos === $to.pos ? "" : " ";
++    const draft = {
++      ownerKey,
++      text: left + selected + right,
++      selection: { start: left.length, end: left.length + selected.length },
++    };
++    const result = resolveTranscriptCommit(draft, draft, text, language);
++    span.textContent =
++      result.kind === "commit" ? result.text.slice(left.length, result.selection.start) : "";
++    if (!span.textContent) return;
++    const box = editor.view.dom;
++    const overflow = span.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom;
++    if (overflow > 0) box.scrollTop += overflow;
++  }, [editor, ownerKey, language, text]);
++  return null;
+ }
+ 
  /**
-  * The level meter for a draft that already had text when dictation began. It floats above the
-  * composer, so the text stays readable while its transcript is on the way.
 diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
 index 4c78617..634e9db 100644
 --- a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
@@ -1657,10 +1663,15 @@ index b75692d..00f5c9e 100644
    });
  }
 diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx b/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
-index e1bbbd7..ada013e 100644
 --- a/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
 +++ b/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
-@@ -12,10 +12,12 @@ import {
+@@ -1,3 +1,5 @@
++import { EditorContent, useEditor } from "@tiptap/react";
++import StarterKit from "@tiptap/starter-kit";
+ import { useLayoutEffect } from "react";
+ import { expect, it, vi } from "vite-plus/test";
+ import { page } from "vite-plus/test/browser";
+@@ -12,10 +14,12 @@
    type ProjectId,
    type SpeechCustomWords,
    type SpeechPostProcessingOptions,
@@ -1673,7 +1684,7 @@ index e1bbbd7..ada013e 100644
  import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
  import { VoiceInputSetup } from "../components/chat/VoiceInputSetup";
  import type { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
-@@ -54,6 +56,7 @@ const mocks = vi.hoisted(() => ({
+@@ -54,6 +58,7 @@
    cleanupDraft: vi.fn(),
    cleanupOptions: [] as SpeechPostProcessingOptions[],
    recordingOptions: [] as SpeechTranscriptionOptions[],
@@ -1681,7 +1692,7 @@ index e1bbbd7..ada013e 100644
    projectWords: {} as Record<string, SpeechCustomWords>,
    transcripts: [] as Array<string | Error>,
    committed: vi.fn(),
-@@ -202,6 +205,7 @@ function mockPlatform(
+@@ -202,6 +207,7 @@
      transcriber: {
        prepare: async () => {
          mocks.recordingOptions.push(input.getTranscriptionOptions());
@@ -1689,7 +1700,7 @@ index e1bbbd7..ada013e 100644
          return {
            locale: "en",
            transcribe: async () => {
-@@ -226,6 +230,7 @@ const THREAD_ENV = "thread-env";
+@@ -226,6 +232,7 @@
  
  function setup(options: { readonly destination?: string | null } = {}) {
    mocks.settings = {};
@@ -1697,7 +1708,7 @@ index e1bbbd7..ada013e 100644
    setDestination(options.destination ?? null);
    if (!options.destination) localStorage.removeItem("t3code:voice-audio-grant:v1");
    chooseTranscriptCleanup(false);
-@@ -271,6 +276,7 @@ function Probe(props: {
+@@ -271,6 +278,7 @@
    readonly projectName?: string;
    readonly cleanup?: boolean;
    readonly showWizard?: boolean;
@@ -1705,7 +1716,7 @@ index e1bbbd7..ada013e 100644
    readonly ownerKey?: string;
    readonly persistent?: boolean;
  }) {
-@@ -280,6 +286,7 @@ function Probe(props: {
+@@ -280,6 +288,7 @@
      projectName: props.projectName,
      cleanup: props.cleanup,
      ownerKey: props.ownerKey ?? "draft",
@@ -1713,18 +1724,28 @@ index e1bbbd7..ada013e 100644
      persistentDraft: props.persistent
        ? {
            readStoredText: () => mocks.storedDraft,
-@@ -298,6 +305,7 @@ function Probe(props: {
+@@ -298,6 +307,7 @@
    useLayoutEffect(() => {
      mocks.voice = value;
    });
-+  if (props.showPreview) return <ComposerDictationPreview ownerKey={props.ownerKey ?? "draft"} />;
++  if (props.showPreview) return <PreviewProbe ownerKey={props.ownerKey ?? "draft"} />;
    return props.showWizard ? (
      <VoiceInputSetup
        {...value.setup}
-@@ -676,6 +684,24 @@ it("cleans text on a cloud-only draft environment only while cleanup is separate
+@@ -676,6 +686,34 @@
    expect(mocks.cleanupCalls).toHaveLength(1);
  });
  
++function PreviewProbe({ ownerKey }: { ownerKey: string }) {
++  const editor = useEditor({ extensions: [StarterKit], editable: false });
++  return (
++    <>
++      <EditorContent editor={editor} />
++      {editor && <ComposerDictationPreview editor={editor} ownerKey={ownerKey} language="auto" />}
++    </>
++  );
++}
++
 +it("previews partial dictation without editing the draft and commits the final transcript", async () => {
 +  setup({ destination: "env-a" });
 +  mocks.transcripts.push("final transcript");
@@ -2021,3 +2042,71 @@ index 7a5dfc3..27626ff 100644
    Schema.Struct({ type: Schema.Literal("finished"), text: Schema.String }),
    Schema.Struct({ type: Schema.Literal("error"), message: Schema.String }),
  ]);
+diff --git a/apps/web/src/components/ComposerPromptEditorTiptap.tsx b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+--- a/apps/web/src/components/ComposerPromptEditorTiptap.tsx
++++ b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+@@ -212,6 +212,7 @@
+   placeholder: string;
+   /** Rendered after the placeholder text, such as a key hint. */
+   placeholderSuffix?: ReactNode;
++  renderDictationPreview?: ((editor: TiptapEditor) => ReactNode) | undefined;
+   ariaLabel?: string | undefined;
+   suggestionListId?: string | undefined;
+   activeSuggestionId?: string | undefined;
+@@ -1255,6 +1256,7 @@
+     className,
+     placeholderClassName,
+     placeholderSuffix,
++    renderDictationPreview,
+     onChange,
+     onVisibleSelectionChange,
+     onCommandKeyDown,
+@@ -2411,7 +2413,7 @@
+           >
+             <EditorContent
+               editor={editor}
+-              className="col-start-1 row-start-1"
++              className="composer-editor-content col-start-1 row-start-1"
+               onKeyDown={(event) => {
+                 if (
+                   event.key === "Control" ||
+@@ -2453,11 +2455,13 @@
+               onCopyCapture={(event) => handleCopyCut(event, false)}
+               onCutCapture={(event) => handleCopyCut(event, true)}
+             />
++            {editor && renderDictationPreview?.(editor)}
+             {isEmpty && contextRecords.size === 0 && placeholder ? (
+               <div
+                 dir="auto"
+                 className={cn(
+                   "pointer-events-none relative col-start-1 row-start-1 text-start leading-relaxed text-placeholder",
++                  "composer-placeholder",
+                   placeholderClassName,
+                 )}
+               >
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -2698,6 +2698,12 @@
+ /* Rich text composer (Tiptap). The stored prompt stays markdown; only the
+    surface renders styled text. Markers (** * ` ~~) appear as non-editable
+    widgets while the caret is on styled text. */
++/* The placeholder remains visible until the first non-empty transcript. */
++.composer-editor-content:has(.dictation-preview:not(:empty)) ~ .composer-placeholder,
++.composer-tiptap:has(.dictation-preview:not(:empty)) .dictation-selection {
++  display: none;
++}
++
+ .composer-tiptap {
+   position: relative;
+ }
+diff --git a/packages/client-runtime/src/voice-input/index.ts b/packages/client-runtime/src/voice-input/index.ts
+--- a/packages/client-runtime/src/voice-input/index.ts
++++ b/packages/client-runtime/src/voice-input/index.ts
+@@ -1,5 +1,6 @@
+ export {
+   VoiceInputController,
++  resolveTranscriptCommit,
+   MICROPHONE_PERMISSION_ERROR,
+   voiceInputBlocksSubmission,
+   type VoiceDraftSnapshot,
