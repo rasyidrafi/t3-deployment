@@ -1,5 +1,5 @@
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 40a4e2526c..9a0d72d0b9 100644
+index 40a4e2526c..784bea61cb 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -1,3 +1,4 @@
@@ -7,7 +7,7 @@ index 40a4e2526c..9a0d72d0b9 100644
  import { copySnapshot } from "./copySnapshot";
  import { VoiceInputSetup } from "./VoiceInputSetup";
  import { useComposerTypingGuard } from "./useComposerTypingGuard";
-@@ -4950,6 +4951,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -4950,6 +4951,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                      keepFullHistory={props.keepFullHistory}
                      onToggleKeepFullHistory={props.onToggleKeepFullHistory}
                    >
@@ -19,6 +19,12 @@ index 40a4e2526c..9a0d72d0b9 100644
 +                    Option.isSome(preparedConnection) ? (
 +                      <LiveCall
 +                        key={`${environmentId}:${activeThreadId}`}
++                        shortcut={{
++                          keybindings,
++                          terminalOpen,
++                          modelPickerOpen: isComposerModelPickerOpen,
++                          disabled: backgroundThread || view !== window,
++                        }}
 +                        environmentId={environmentId}
 +                        threadId={activeThreadId}
 +                      />
@@ -28,10 +34,10 @@ index 40a4e2526c..9a0d72d0b9 100644
                        environmentId={speechInput.transcriptionEnvironmentId}
 diff --git a/apps/web/src/components/chat/LiveCall.browser.test.tsx b/apps/web/src/components/chat/LiveCall.browser.test.tsx
 new file mode 100644
-index 0000000000..56ed365082
+index 0000000000..3a819c0830
 --- /dev/null
 +++ b/apps/web/src/components/chat/LiveCall.browser.test.tsx
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,158 @@
 +import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 +import { expect, it, vi } from "vite-plus/test";
 +import { act, render } from "../../../test/render";
@@ -41,6 +47,8 @@ index 0000000000..56ed365082
 +  start: vi.fn(),
 +  stop: vi.fn(),
 +  status: vi.fn(),
++  computer: vi.fn(),
++  computerCommand: {},
 +  startCommand: { permissionAtom: () => null },
 +  stopCommand: {},
 +  statusCommand: {},
@@ -52,19 +60,23 @@ index 0000000000..56ed365082
 +}));
 +// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- isolate WebRTC controls from the environment transport
 +vi.mock(import("~/state/live"), () => ({
++  liveDelegate: mocks.startCommand as never,
++  liveReply: mocks.stopCommand as never,
 +  liveStart: mocks.startCommand as never,
 +  liveStop: mocks.stopCommand as never,
 +  liveStatus: mocks.statusCommand as never,
-+  liveComputer: {} as never,
++  liveComputer: mocks.computerCommand as never,
 +}));
 +// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- isolate WebRTC controls from the environment transport
 +vi.mock(import("~/state/use-atom-command"), () => ({
 +  useAtomCommand: ((command: unknown) =>
-+    command === mocks.startCommand
-+      ? mocks.start
-+      : command === mocks.stopCommand
-+        ? mocks.stop
-+        : mocks.status) as never,
++    command === mocks.computerCommand
++      ? mocks.computer
++      : command === mocks.startCommand
++        ? mocks.start
++        : command === mocks.stopCommand
++          ? mocks.stop
++          : mocks.status) as never,
 +}));
 +
 +it("negotiates audio, mutes the microphone and retries blocked playback", async () => {
@@ -139,12 +151,57 @@ index 0000000000..56ed365082
 +    input: { sessionId: "session" },
 +  });
 +});
++
++it("checks windows in the call environment before starting Skydive", async () => {
++  using _cleanup = {
++    [Symbol.dispose]: () => {
++      localStorage.removeItem("t3.live.assistant.v1");
++      vi.clearAllMocks();
++    },
++  };
++  vi.clearAllMocks();
++  localStorage.setItem(
++    "t3.live.assistant.v1",
++    JSON.stringify({
++      mode: "skydive",
++      captions: true,
++      microphone: true,
++      drawing: false,
++      effort: "medium",
++      source: "window",
++      target: "old-window",
++    }),
++  );
++  mocks.computer.mockResolvedValue({
++    _tag: "Success",
++    value: {
++      available: true,
++      message: "Available",
++      windows: [{ id: "window-1", label: "Editor" }],
++    },
++  });
++  await using screen = await render(
++    <LiveCall
++      environmentId={EnvironmentId.make("environment")}
++      threadId={ThreadId.make("thread")}
++    />,
++  );
++  await screen.getByRole("button", { name: "Start Skydive" }).click();
++  await expect
++    .poll(() => mocks.computer)
++    .toHaveBeenCalledWith({
++      environmentId: "environment",
++      input: { op: "status" },
++    });
++  expect(mocks.start).not.toHaveBeenCalled();
++  await screen.getByRole("button", { name: "Cancel" }).click();
++});
 diff --git a/apps/web/src/components/chat/LiveCall.tsx b/apps/web/src/components/chat/LiveCall.tsx
 new file mode 100644
-index 0000000000..cd7643cf1a
+index 0000000000..6bb772e108
 --- /dev/null
 +++ b/apps/web/src/components/chat/LiveCall.tsx
-@@ -0,0 +1,653 @@
+@@ -0,0 +1,841 @@
 +import { useEffect, useRef, useState } from "react";
 +import { useAtomValue } from "@effect/atom-react";
 +import { LiveError, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
@@ -152,12 +209,20 @@ index 0000000000..cd7643cf1a
 +import * as Schema from "effect/Schema";
 +import { useGT } from "gt-react";
 +import { MicIcon, MicOffIcon, MonitorIcon, PhoneIcon, PhoneOffIcon, SendIcon } from "lucide-react";
-+import { liveComputer, liveStart, liveStatus, liveStop } from "~/state/live";
++import {
++  liveDelegate,
++  liveReply,
++  liveComputer,
++  liveStart,
++  liveStatus,
++  liveStop,
++} from "~/state/live";
 +import { useAtomCommand } from "~/state/use-atom-command";
 +import { Button } from "../ui/button";
 +import { LiveCallResources, liveTranscriptEvent } from "./liveCallResources";
-+import { LiveOptions } from "./LiveOptions";
-+import { readPreferences, savePreferences } from "./livePreferences";
++import { useLiveCallShortcut } from "./useLiveCallShortcut";
++import { readPreferences } from "./livePreferences";
++import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 +import { setupScreen, waitForIce } from "./liveScreen";
 +import { drawInk, remotePreview } from "./livePreview";
 +
@@ -178,14 +243,26 @@ index 0000000000..cd7643cf1a
 +};
 +
 +export function LiveCall({
-+  environmentId,
++  shortcut,
++  environmentId: threadEnvironment,
 +  threadId,
 +}: {
++  shortcut?: Omit<NonNullable<Parameters<typeof useLiveCallShortcut>[0]>, "toggle">;
 +  environmentId: EnvironmentId;
 +  threadId: ThreadId;
 +}) {
 +  const gt = useGT();
++  const [prefs, setPrefs] = useState(() => readPreferences(threadEnvironment));
++  const environmentId = prefs.host ?? threadEnvironment;
++  const clientDelegation =
++    environmentId !== threadEnvironment || prefs.access === "ask" || prefs.access === "view";
 +  const allowed = useAtomValue(liveStart.permissionAtom(environmentId));
++  const canDelegate = useAtomValue(liveDelegate.permissionAtom(threadEnvironment));
++  const delegateRpc = useAtomCommand(liveDelegate, { reportFailure: false });
++  const replyRpc = useAtomCommand(liveReply, { reportFailure: false });
++  const [request, setRequest] = useState<{ id: string; text: string } | null>(null);
++  const [sending, setSending] = useState(false);
++  const handled = useRef(new Set<string>());
 +  const startRpc = useAtomCommand(liveStart, { reportFailure: false });
 +  const statusRpc = useAtomCommand(liveStatus, { reportFailure: false });
 +  const stopRpc = useAtomCommand(liveStop, { reportFailure: false });
@@ -199,7 +276,9 @@ index 0000000000..cd7643cf1a
 +  const [click, setClick] = useState<Click | null>(null);
 +  const [acting, setActing] = useState(false);
 +  const [computer, setComputer] = useState<Computer | null>(null);
-+  const [prefs, setPrefs] = useState(readPreferences);
++  const [choosingWindow, setChoosingWindow] = useState(false);
++  const [chosenWindow, setChosenWindow] = useState("");
++
 +  const [engine, setEngine] = useState<Engine>("live");
 +  const [status, setStatus] = useState<"idle" | "connecting" | "connected" | "stopping">("idle");
 +  const [error, setError] = useState("");
@@ -208,7 +287,7 @@ index 0000000000..cd7643cf1a
 +  const [transcript, setTranscript] = useState("");
 +  const [prompt, setPrompt] = useState("");
 +  const windowTarget =
-+    prefs.source === "window" ? computer?.windows?.find((w) => w.id === prefs.target) : undefined;
++    prefs.source === "window" ? computer?.windows?.find((w) => w.id === chosenWindow) : undefined;
 +  const screen = engine === "skydive";
 +  const active = status === "connected" || status === "connecting";
 +
@@ -222,14 +301,30 @@ index 0000000000..cd7643cf1a
 +    [],
 +  );
 +
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- settings may change while the composer remains mounted
++  useEffect(() => {
++    if (status !== "idle" || choosingWindow) return;
++    const sync = () => setPrefs(readPreferences(threadEnvironment));
++    sync();
++    window.addEventListener("t3-live-preferences", sync);
++    window.addEventListener("storage", sync);
++    return () => {
++      window.removeEventListener("t3-live-preferences", sync);
++      window.removeEventListener("storage", sync);
++    };
++  }, [threadEnvironment, status, choosingWindow]);
++
++  const refreshId = useRef(0);
 +  async function refresh() {
++    const id = ++refreshId.current;
 +    const result = await computerRpc({ environmentId, input: { op: "status" } });
++    if (id !== refreshId.current) return;
 +    setComputer(
 +      result._tag === "Success"
 +        ? result.value
 +        : { available: false, message: gt`Computer access is unavailable on this environment.` },
 +    );
-+    setPrefs((previous) => ({ ...previous, target: "" }));
++    setChosenWindow("");
 +  }
 +
 +  function clearMedia() {
@@ -241,6 +336,10 @@ index 0000000000..cd7643cf1a
 +    actionController.current = null;
 +    pending.current = null;
 +    setClick(null);
++    refreshId.current++;
++    setRequest(null);
++    setSending(false);
++    handled.current.clear();
 +    setActing(false);
 +    setPlaybackBlocked(false);
 +    setTranscript("");
@@ -249,6 +348,7 @@ index 0000000000..cd7643cf1a
 +  async function end(call: LiveCallResources | null, message = "") {
 +    if (!call || callRef.current !== call) return;
 +    call.close();
++    setChoosingWindow(false);
 +    clearMedia();
 +    setStatus("stopping");
 +    const released = await call.waitForStop();
@@ -308,7 +408,52 @@ index 0000000000..cd7643cf1a
 +    }
 +  }
 +
-+  async function start(next: Engine) {
++  async function handleRequest(approve: boolean, task = request) {
++    const call = callRef.current;
++    if (!task || !call?.sessionId || call.closed || handled.current.has(task.id)) return;
++    handled.current.add(task.id);
++    setSending(true);
++    const signal = call.controller.signal;
++    try {
++      let text = "The user declined the request.";
++      if (approve) {
++        const result = await delegateRpc(
++          { environmentId: threadEnvironment, input: { threadId, text: task.text } },
++          { signal },
++        );
++        text =
++          result._tag === "Success"
++            ? result.value.slice(0, 100000)
++            : "The thread could not complete the request.";
++      }
++      if (call.closed) return;
++      const reply = await replyRpc(
++        { environmentId, input: { sessionId: call.sessionId, id: task.id, text } },
++        { signal },
++      );
++      if (reply._tag !== "Success") throw new Error("Reply failed");
++    } catch {
++      if (!call.closed) void end(call, gt`Could not return the result to the calling machine.`);
++    } finally {
++      if (!call.closed) {
++        setRequest(null);
++        setSending(false);
++      }
++    }
++  }
++
++  function requestStart(next: Engine) {
++    if (next === "skydive" && prefs.source === "window") {
++      setComputer(null);
++      setChosenWindow("");
++      setChoosingWindow(true);
++      void refresh();
++      return;
++    }
++    void start(next);
++  }
++
++  async function start(next: Engine, selectedTarget = "") {
 +    const previous = callRef.current;
 +    if (
 +      previous &&
@@ -317,10 +462,13 @@ index 0000000000..cd7643cf1a
 +      return;
 +    const sharing = next === "skydive";
 +    const remote = sharing && prefs.source === "window";
-+    if (remote && !windowTarget) {
-+      setError(gt`Select a computer window in Live settings first.`);
++    const target = remote ? computer?.windows?.find((w) => w.id === selectedTarget) : undefined;
++    if (remote && !target) {
++      setError(gt`Select a computer window first.`);
 +      return;
 +    }
++    setChoosingWindow(false);
++    setChosenWindow(target?.id ?? "");
 +    const context = previous ? transcript.slice(-2000) : "";
 +    const keepMuted = previous ? muted : !prefs.microphone;
 +    previous?.close();
@@ -459,8 +607,10 @@ index 0000000000..cd7643cf1a
 +                width: preview.canvas.width,
 +                height: preview.canvas.height,
 +              };
++              if (prefs.access === "view") return answer(call, id, false);
 +              pending.current = item;
-+              setClick(item);
++              if (prefs.access === "full") void decide(item, true);
++              else setClick(item);
 +            } else answer(call, id, false);
 +          },
 +        });
@@ -489,13 +639,14 @@ index 0000000000..cd7643cf1a
 +        environmentId,
 +        input: {
 +          threadId,
++          ...(clientDelegation ? { clientDelegation: true } : {}),
 +          offer: sdp,
 +          ...(sharing
 +            ? {
 +                engine: "skydive" as const,
 +                drawing: prefs.drawing,
 +                effort: prefs.effort,
-+                ...(windowTarget ? { target: windowTarget.id } : {}),
++                ...(target ? { target: target.id } : {}),
 +              }
 +            : {}),
 +          ...(context ? { context } : {}),
@@ -519,6 +670,17 @@ index 0000000000..cd7643cf1a
 +            { signal: statusSignal },
 +          );
 +          if (response._tag === "Failure" || statusSignal.aborted || call.closed) return null;
++          const task = response.value.delegation;
++          if (
++            clientDelegation &&
++            !sharing &&
++            task &&
++            response.value.active &&
++            !handled.current.has(task.id)
++          ) {
++            if (prefs.access === "ask") setRequest(task);
++            else void handleRequest(prefs.access !== "view" && canDelegate, task);
++          }
 +          if (response.value.transcript) setTranscript(response.value.transcript.slice(-2000));
 +          return response.value.active;
 +        },
@@ -612,36 +774,46 @@ index 0000000000..cd7643cf1a
 +      void end(callRef.current, gt`Could not send the instruction.`);
 +    }
 +  }
++  function toggleCall() {
++    if (active) void end(callRef.current);
++    else if (choosingWindow) setChoosingWindow(false);
++    else if (status === "idle" && allowed)
++      requestStart(prefs.mode === "skydive" ? "skydive" : "live");
++  }
++  const shortcutLabel = useLiveCallShortcut(
++    shortcut
++      ? {
++          ...shortcut,
++          disabled: shortcut.disabled || status === "stopping" || (!active && !allowed),
++          toggle: toggleCall,
++        }
++      : undefined,
++  );
++  const startLabel = prefs.mode === "skydive" ? gt`Start Skydive` : gt`Start live call`;
 +  const ready = status === "connected";
 +  const showScreen = screen && active;
 +  const showPanel =
-+    showScreen || (active && prefs.captions && transcript) || error || playbackBlocked;
++    request ||
++    choosingWindow ||
++    showScreen ||
++    (active && prefs.captions && transcript) ||
++    error ||
++    playbackBlocked;
 +  return (
 +    <div className="relative flex items-center gap-1">
 +      <audio ref={audioRef} autoPlay />
 +      {status === "idle" ? (
 +        <>
-+          <LiveOptions
-+            value={prefs}
-+            onChange={(value) => {
-+              setPrefs(value);
-+              savePreferences(value);
-+              setError("");
-+            }}
-+            computer={computer}
-+            refresh={() => void refresh()}
-+            disabled={!allowed}
-+          />
 +          <Button
 +            type="button"
 +            variant="ghost"
 +            size="icon-sm"
 +            disabled={!allowed}
-+            onClick={() => void start(prefs.mode === "skydive" ? "skydive" : "live")}
-+            aria-label={prefs.mode === "skydive" ? gt`Start Skydive` : gt`Start live call`}
-+            title={prefs.mode === "skydive" ? gt`Start Skydive` : gt`Start live call`}
++            onClick={toggleCall}
++            aria-label={startLabel}
++            title={shortcutLabel ? `${startLabel} (${shortcutLabel})` : startLabel}
 +          >
-+            {prefs.mode === "skydive" ? <MonitorIcon /> : <PhoneIcon />}
++            <PhoneIcon />
 +          </Button>
 +        </>
 +      ) : (
@@ -660,8 +832,8 @@ index 0000000000..cd7643cf1a
 +              type="button"
 +              variant="ghost"
 +              size="icon-sm"
-+              disabled={acting}
-+              onClick={() => void start(screen ? "live" : "skydive")}
++              disabled={acting || !!request}
++              onClick={() => requestStart(screen ? "live" : "skydive")}
 +              aria-label={screen ? gt`Return to Live` : gt`Switch to Skydive`}
 +              title={screen ? gt`Return to Live` : gt`Switch to Skydive`}
 +            >
@@ -687,6 +859,7 @@ index 0000000000..cd7643cf1a
 +            disabled={!active}
 +            onClick={() => void end(callRef.current)}
 +            aria-label={gt`End live call`}
++            title={shortcutLabel ? `${gt`End live call`} (${shortcutLabel})` : gt`End live call`}
 +          >
 +            <PhoneOffIcon className="text-destructive" />
 +          </Button>
@@ -696,6 +869,78 @@ index 0000000000..cd7643cf1a
 +        hidden={!showPanel}
 +        className="absolute right-0 bottom-full z-20 mb-2 max-h-[60vh] w-80 max-w-[80vw] space-y-2 overflow-auto rounded-xl border bg-popover p-3 text-sm text-popover-foreground shadow-lg"
 +      >
++        {request ? (
++          <div className="space-y-2">
++            <p>{gt`Send this request to the current thread and share its answer with the calling machine?`}</p>
++            <p className="max-h-40 overflow-auto whitespace-pre-wrap wrap-anywhere text-xs">
++              {request.text}
++            </p>
++            <div className="flex gap-2">
++              <Button
++                type="button"
++                variant="outline"
++                size="sm"
++                disabled={sending}
++                onClick={() => void handleRequest(false)}
++              >{gt`Deny`}</Button>
++              <Button
++                type="button"
++                size="sm"
++                disabled={sending || !canDelegate}
++                onClick={() => void handleRequest(true)}
++              >
++                {sending ? gt`Waiting…` : gt`Send to thread`}
++              </Button>
++            </div>
++          </div>
++        ) : null}
++        {choosingWindow ? (
++          <div className="space-y-2">
++            <p>{gt`Choose a computer window`}</p>
++            <p role="status" className="text-xs text-muted-foreground">
++              {computer?.message ?? gt`Checking available windows…`}
++            </p>
++            {computer?.available && computer.windows?.length ? (
++              <Select
++                value={chosenWindow || null}
++                onValueChange={(id) => setChosenWindow(id ?? "")}
++              >
++                <SelectTrigger aria-label={gt`Window`}>
++                  <SelectValue placeholder={gt`Choose a window`}>
++                    {computer.windows.find((w) => w.id === chosenWindow)?.label}
++                  </SelectValue>
++                </SelectTrigger>
++                <SelectPopup>
++                  {computer.windows.map((w) => (
++                    <SelectItem key={w.id} value={w.id}>
++                      {w.label}
++                    </SelectItem>
++                  ))}
++                </SelectPopup>
++              </Select>
++            ) : null}
++            <div className="flex gap-2">
++              <Button
++                type="button"
++                size="sm"
++                variant="outline"
++                onClick={() => void refresh()}
++              >{gt`Refresh`}</Button>
++              <Button
++                type="button"
++                size="sm"
++                variant="outline"
++                onClick={() => setChoosingWindow(false)}
++              >{gt`Cancel`}</Button>
++              <Button
++                type="button"
++                size="sm"
++                disabled={!chosenWindow}
++                onClick={() => void start("skydive", chosenWindow)}
++              >{gt`Start Skydive`}</Button>
++            </div>
++          </div>
++        ) : null}
 +        {showScreen ? (
 +          <div className="flex items-center gap-2 text-xs">
 +            <MonitorIcon className="size-4" />
@@ -800,266 +1045,376 @@ index 0000000000..cd7643cf1a
 +}
 diff --git a/apps/web/src/components/chat/LiveOptions.browser.test.tsx b/apps/web/src/components/chat/LiveOptions.browser.test.tsx
 new file mode 100644
-index 0000000000..36bf3cc656
+index 0000000000..be426d610b
 --- /dev/null
 +++ b/apps/web/src/components/chat/LiveOptions.browser.test.tsx
-@@ -0,0 +1,29 @@
-+import { useState } from "react";
+@@ -0,0 +1,43 @@
++import type { EnvironmentId } from "@t3tools/contracts";
 +import { expect, it, vi } from "vite-plus/test";
 +import { render } from "../../../test/render";
-+import { defaultPreferences, LiveOptions } from "./LiveOptions";
++import { LiveOptions } from "./LiveOptions";
++import { readPreferences, savePreferences } from "./livePreferences";
 +
-+it("only checks computer windows when explicitly requested", async () => {
-+  const refresh = vi.fn();
-+  function TestOptions() {
-+    const [value, onChange] = useState(defaultPreferences);
-+    return (
-+      <LiveOptions
-+        value={value}
-+        onChange={onChange}
-+        computer={null}
-+        refresh={refresh}
-+        disabled={false}
-+      />
-+    );
-+  }
-+  await using screen = await render(<TestOptions />);
-+  expect(refresh).not.toHaveBeenCalled();
-+  await screen.getByRole("button", { name: "Live settings" }).click();
-+  expect(refresh).not.toHaveBeenCalled();
++vi.mock(import("../settings/LiveConnectionSettings"), () => ({
++  LiveConnectionSettings: () => <></>,
++}));
++
++it("saves screen preferences without storing a window selection", async () => {
++  using _cleanup = {
++    [Symbol.dispose]: () => {
++      localStorage.removeItem("t3.live.assistant.v1");
++    },
++  };
++  localStorage.removeItem("t3.live.assistant.v1");
++  await using screen = await render(<LiveOptions />);
++  await screen.getByRole("combobox", { name: "Mode" }).click();
++  await screen.getByRole("option", { name: "Skydive", exact: true }).click();
 +  await screen.getByRole("combobox", { name: "Screen source" }).click();
 +  await screen.getByRole("option", { name: "Window" }).click();
-+  expect(refresh).not.toHaveBeenCalled();
-+  await screen.getByRole("button", { name: "Refresh" }).click();
-+  expect(refresh).toHaveBeenCalledOnce();
++  expect(JSON.parse(localStorage.getItem("t3.live.assistant.v1") ?? "{}")).toMatchObject({
++    source: "window",
++  });
++  expect(localStorage.getItem("t3.live.assistant.v1")).not.toContain("target");
++});
++
++it("applies an all-environment change without losing other environment overrides", () => {
++  using _cleanup = {
++    [Symbol.dispose]: () => {
++      localStorage.removeItem("t3.live.assistant.v1");
++    },
++  };
++  localStorage.removeItem("t3.live.assistant.v1");
++  const id = "environment-one" as EnvironmentId;
++  savePreferences({ ...readPreferences(id), mode: "skydive", source: "window" }, id, [
++    "mode",
++    "source",
++  ]);
++  savePreferences({ ...readPreferences(), mode: "combined" }, undefined, ["mode"]);
++  expect(readPreferences(id)).toMatchObject({ mode: "combined", source: "window", host: null });
 +});
 diff --git a/apps/web/src/components/chat/LiveOptions.tsx b/apps/web/src/components/chat/LiveOptions.tsx
 new file mode 100644
-index 0000000000..2d60964300
+index 0000000000..119ff81ba7
 --- /dev/null
 +++ b/apps/web/src/components/chat/LiveOptions.tsx
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,319 @@
++import { Link } from "@tanstack/react-router";
++import { shortcutLabelForCommand } from "../../keybindings";
++import { keybindingSearchAnchorId } from "../settings/settingsSearch";
++import { useEffect, useState } from "react";
++import type { EnvironmentId } from "@t3tools/contracts";
++import { MonitorIcon } from "lucide-react";
 +import { T, useGT } from "gt-react";
-+import { Settings2Icon } from "lucide-react";
-+import { Button } from "../ui/button";
-+import { Checkbox } from "../ui/checkbox";
-+import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
++import { useEnvironments } from "../../state/environments";
 +import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
-+import { ComposerControl, ComposerControlIcon } from "./ComposerControl";
++import { Switch } from "../ui/switch";
++import { SettingsRow, SettingsSection } from "../settings/settingsLayout";
++import { useOptionalSettingsScope } from "../settings/SettingsScopeContext";
++import { LiveConnectionSettings } from "../settings/LiveConnectionSettings";
++import { readPreferences, savePreferences } from "./livePreferences";
 +
 +export type LivePreferences = {
 +  mode: "live" | "skydive" | "combined";
++  access: "ask" | "auto" | "full" | "view";
 +  captions: boolean;
 +  microphone: boolean;
 +  drawing: boolean;
 +  effort: "low" | "medium" | "high";
 +  source: "display" | "window";
-+  target: string;
++  host: EnvironmentId | null;
 +};
 +
-+export const defaultPreferences: LivePreferences = {
-+  mode: "live",
-+  captions: true,
-+  microphone: true,
-+  drawing: false,
-+  effort: "medium",
-+  source: "display",
-+  target: "",
-+};
-+
-+export function LiveOptions({
-+  value,
-+  onChange,
-+  computer,
-+  refresh,
-+  disabled,
-+}: {
-+  value: LivePreferences;
-+  onChange: (value: LivePreferences) => void;
-+  computer: {
-+    available: boolean;
-+    message: string;
-+    windows?: readonly { id: string; label: string }[];
-+  } | null;
-+  refresh: () => void;
-+  disabled: boolean;
-+}) {
++export function LiveOptions() {
 +  const gt = useGT();
++  const scope = useOptionalSettingsScope();
++  const { environments } = useEnvironments();
++  const environmentId = scope?.scope.kind === "environment" ? scope.scope.environmentId : undefined;
++  const [, refresh] = useState(0);
++  useEffect(() => {
++    const sync = () => refresh((revision) => revision + 1);
++    window.addEventListener("t3-live-preferences", sync);
++    window.addEventListener("storage", sync);
++    return () => {
++      window.removeEventListener("t3-live-preferences", sync);
++      window.removeEventListener("storage", sync);
++    };
++  }, []);
++
++  const scoped = environmentId ? [] : environments.map((e) => readPreferences(e.environmentId));
++  const value = scoped[0] ?? readPreferences(environmentId);
++  const mixed = (field: keyof LivePreferences) => scoped.some((p) => p[field] !== value[field]);
++  const shortcut = scope?.environment?.serverConfig?.keybindings;
++  const label =
++    shortcut &&
++    shortcutLabelForCommand(shortcut, "composer.liveCall", {
++      context: { terminalFocus: false, terminalOpen: false },
++    });
++  const accessLabels = { ask: gt`Ask`, auto: gt`Auto`, full: gt`Full access`, view: gt`View only` };
++  const choices = environments.filter(
++    (environment) =>
++      environment.connection.phase === "connected" &&
++      environment.serverConfig?.environment.capabilities.liveAssistant,
++  );
++  const chosen = choices.find((environment) => environment.environmentId === value.host);
++  function change<K extends keyof LivePreferences>(field: K, next: LivePreferences[K]) {
++    savePreferences({ ...value, [field]: next }, environmentId, [field]);
++  }
 +  return (
-+    <Popover>
-+      <PopoverTrigger
-+        render={<ComposerControl aria-label={gt`Live settings`} disabled={disabled} />}
-+      >
-+        <ComposerControlIcon icon={Settings2Icon} />
-+      </PopoverTrigger>
-+      <PopoverPopup side="top" align="start" width="md">
-+        <div className="flex flex-col gap-4 text-sm">
-+          <PopoverTitle>
-+            <T>Live settings</T>
-+          </PopoverTitle>
-+          <div className="flex flex-col gap-1.5">
-+            <span>
-+              <T>Mode</T>
-+            </span>
-+            <Select
-+              value={value.mode}
-+              onValueChange={(mode) => {
-+                if (mode) onChange({ ...value, mode });
-+              }}
-+              disabled={disabled}
-+            >
-+              <SelectTrigger aria-label={gt`Mode`}>
-+                <SelectValue>
-+                  {
-+                    { live: gt`Live`, skydive: gt`Skydive`, combined: gt`Live and Skydive` }[
-+                      value.mode
-+                    ]
-+                  }
-+                </SelectValue>
-+              </SelectTrigger>
-+              <SelectPopup>
-+                <SelectItem value="live">
-+                  <T>Live</T>
-+                </SelectItem>
-+                <SelectItem value="skydive">
-+                  <T>Skydive</T>
-+                </SelectItem>
-+                <SelectItem value="combined">
-+                  <T>Live and Skydive</T>
-+                </SelectItem>
-+              </SelectPopup>
-+            </Select>
-+            {value.mode === "combined" ? (
-+              <p className="text-xs text-muted-foreground">
-+                <T>
-+                  Starts with Live. Switch manually between Live and Skydive. Only one runs at a
-+                  time.
-+                </T>
-+              </p>
-+            ) : null}
-+          </div>
-+          <div className="flex flex-col gap-3">
-+            <label className="flex items-center gap-2">
-+              <Checkbox
-+                checked={value.captions}
-+                disabled={disabled}
-+                onCheckedChange={(captions) => onChange({ ...value, captions })}
-+              />
-+              <T>Captions</T>
-+            </label>
-+            <label className="flex items-center gap-2">
-+              <Checkbox
-+                checked={value.microphone}
-+                disabled={disabled}
-+                onCheckedChange={(microphone) => onChange({ ...value, microphone })}
-+              />
-+              <T>Microphone</T>
-+            </label>
-+            <label className="flex items-center gap-2">
-+              <Checkbox
-+                checked={value.drawing}
-+                disabled={disabled}
-+                onCheckedChange={(drawing) => onChange({ ...value, drawing })}
-+              />
-+              <T>Drawing</T>
-+            </label>
-+          </div>
-+          <div className="flex flex-col gap-1.5">
-+            <span>
-+              <T>Effort</T>
-+            </span>
-+            <Select
-+              value={value.effort}
-+              onValueChange={(effort) => {
-+                if (effort) onChange({ ...value, effort });
-+              }}
-+              disabled={disabled}
-+            >
-+              <SelectTrigger aria-label={gt`Effort`}>
-+                <SelectValue>
-+                  {{ low: gt`Low`, medium: gt`Medium`, high: gt`High` }[value.effort]}
-+                </SelectValue>
-+              </SelectTrigger>
-+              <SelectPopup>
-+                <SelectItem value="low">
-+                  <T>Low</T>
-+                </SelectItem>
-+                <SelectItem value="medium">
-+                  <T>Medium</T>
-+                </SelectItem>
-+                <SelectItem value="high">
-+                  <T>High</T>
-+                </SelectItem>
-+              </SelectPopup>
-+            </Select>
-+          </div>
-+          <div className="flex flex-col gap-1.5">
-+            <span>
-+              <T>Screen source</T>
-+            </span>
-+            <Select
-+              value={value.source}
-+              onValueChange={(source) => {
-+                if (source) onChange({ ...value, source });
-+              }}
-+              disabled={disabled}
-+            >
-+              <SelectTrigger aria-label={gt`Screen source`}>
-+                <SelectValue>
-+                  {{ display: gt`Display`, window: gt`Window` }[value.source]}
-+                </SelectValue>
-+              </SelectTrigger>
-+              <SelectPopup>
-+                <SelectItem value="display">
-+                  <T>Display</T>
-+                </SelectItem>
-+                <SelectItem value="window">
-+                  <T>Window</T>
-+                </SelectItem>
-+              </SelectPopup>
-+            </Select>
-+          </div>
-+          {value.source === "window" ? (
-+            <div className="flex flex-col gap-2">
-+              <div className="flex items-center justify-between gap-2">
-+                <span>
-+                  <T>Computer windows</T>
++    <SettingsSection
++      id="live-assistant"
++      title={gt`Live Assistant`}
++      description={gt`Call preferences are saved in this browser. Connection settings are saved on the selected machines.`}
++    >
++      <SettingsRow
++        devicePreference
++        mixed={mixed("host")}
++        title={gt`Call with`}
++        description={gt`This machine connects to the gateway and provides windows. Coding tasks stay in the current thread.`}
++        control={
++          <Select
++            value={mixed("host") ? null : (value.host ?? "thread")}
++            onValueChange={(id) => {
++              if (id) change("host", id === "thread" ? null : (id as EnvironmentId));
++            }}
++          >
++            <SelectTrigger size="sm" aria-label={gt`Call with`}>
++              <SelectValue placeholder={gt`Mixed`}>
++                {mixed("host") ? (
++                  gt`Mixed`
++                ) : (
++                  <>
++                    <span className="flex items-center gap-2">
++                      <MonitorIcon aria-hidden className="size-4" />
++                      {value.host
++                        ? (chosen?.label ?? gt`Chosen environment (unavailable)`)
++                        : gt`Thread environment`}
++                    </span>
++                  </>
++                )}
++              </SelectValue>
++            </SelectTrigger>
++            <SelectPopup>
++              <SelectItem value="thread">
++                <span className="flex items-center gap-2">
++                  <MonitorIcon aria-hidden className="size-4" />
++                  <T>Thread environment</T>
 +                </span>
-+                <Button variant="outline" size="xs" disabled={disabled} onClick={refresh}>
-+                  <T>Refresh</T>
-+                </Button>
-+              </div>
-+              <p className="text-xs text-muted-foreground" role="status">
-+                {computer?.message ?? gt`Refresh to check available windows.`}
-+              </p>
-+              {computer?.available && computer.windows?.length ? (
-+                <Select
-+                  value={value.target || null}
-+                  onValueChange={(target) => {
-+                    if (target) onChange({ ...value, target });
-+                  }}
-+                  disabled={disabled}
-+                >
-+                  <SelectTrigger aria-label={gt`Window`}>
-+                    <SelectValue placeholder={gt`Choose a window`}>
-+                      {computer.windows.find((w) => w.id === value.target)?.label ??
-+                        gt`Choose a window`}
-+                    </SelectValue>
-+                  </SelectTrigger>
-+                  <SelectPopup>
-+                    {computer.windows.map((window) => (
-+                      <SelectItem key={window.id} value={window.id}>
-+                        {window.label}
-+                      </SelectItem>
-+                    ))}
-+                  </SelectPopup>
-+                </Select>
++              </SelectItem>
++              {choices.map((item) => (
++                <SelectItem key={item.environmentId} value={item.environmentId}>
++                  <span className="flex items-center gap-2">
++                    <MonitorIcon aria-hidden className="size-4" />
++                    {item.label}
++                  </span>
++                </SelectItem>
++              ))}
++              {value.host && !chosen ? (
++                <SelectItem value={value.host}>
++                  <T>Chosen environment (unavailable)</T>
++                </SelectItem>
 +              ) : null}
-+            </div>
-+          ) : null}
-+        </div>
-+      </PopoverPopup>
-+    </Popover>
++            </SelectPopup>
++          </Select>
++        }
++      />
++      <SettingsRow
++        devicePreference
++        mixed={mixed("mode")}
++        title={gt`Mode`}
++        description={gt`Combined mode starts with Live. Switch to screen sharing during a call.`}
++        control={
++          <Select
++            value={mixed("mode") ? null : value.mode}
++            onValueChange={(mode) => {
++              if (mode) change("mode", mode);
++            }}
++          >
++            <SelectTrigger size="sm" aria-label={gt`Mode`}>
++              <SelectValue placeholder={gt`Mixed`}>
++                {mixed("mode") ? (
++                  gt`Mixed`
++                ) : (
++                  <>
++                    {
++                      { live: gt`Live`, skydive: gt`Skydive`, combined: gt`Live and Skydive` }[
++                        value.mode
++                      ]
++                    }
++                  </>
++                )}
++              </SelectValue>
++            </SelectTrigger>
++            <SelectPopup>
++              <SelectItem value="live">
++                <T>Live</T>
++              </SelectItem>
++              <SelectItem value="skydive">
++                <T>Skydive</T>
++              </SelectItem>
++              <SelectItem value="combined">
++                <T>Live and Skydive</T>
++              </SelectItem>
++            </SelectPopup>
++          </Select>
++        }
++      />
++      <SettingsRow
++        devicePreference
++        mixed={mixed("access")}
++        title={gt`Call permissions`}
++        description={
++          mixed("access")
++            ? gt`Permissions differ across environments.`
++            : value.access === "full"
++              ? gt`Send coding requests and click in the selected window automatically. Thread permissions still apply.`
++              : value.access === "auto"
++                ? gt`Send coding requests automatically. Ask before clicking in a window.`
++                : value.access === "ask"
++                  ? gt`Ask before sending each coding request or clicking in a window.`
++                  : gt`Talk and share your screen without sending tasks or clicking.`
++        }
++        control={
++          <Select
++            value={mixed("access") ? null : value.access}
++            onValueChange={(access) => {
++              if (access) change("access", access);
++            }}
++          >
++            <SelectTrigger size="sm" aria-label={gt`Call permissions`}>
++              <SelectValue placeholder={gt`Mixed`}>
++                {mixed("access") ? gt`Mixed` : accessLabels[value.access]}
++              </SelectValue>
++            </SelectTrigger>
++            <SelectPopup>
++              {(["view", "ask", "auto", "full"] as const).map((access) => (
++                <SelectItem key={access} value={access}>
++                  {accessLabels[access]}
++                </SelectItem>
++              ))}
++            </SelectPopup>
++          </Select>
++        }
++      />
++      <SettingsRow
++        title={gt`Call shortcut`}
++        description={gt`Start or end a call in the active thread.`}
++        control={
++          <Link
++            to="/settings/keybindings"
++            hash={keybindingSearchAnchorId("composer.liveCall")}
++            className="text-xs underline underline-offset-4"
++          >
++            {label || gt`Set shortcut`}
++          </Link>
++        }
++      />
++      <SettingsRow
++        devicePreference
++        mixed={mixed("captions")}
++        title={gt`Captions`}
++        control={
++          <Switch
++            aria-label={gt`Captions`}
++            checked={value.captions}
++            onCheckedChange={(captions) => change("captions", captions)}
++          />
++        }
++      />
++      <SettingsRow
++        devicePreference
++        mixed={mixed("microphone")}
++        title={gt`Microphone`}
++        control={
++          <Switch
++            aria-label={gt`Live Assistant microphone`}
++            checked={value.microphone}
++            onCheckedChange={(microphone) => change("microphone", microphone)}
++          />
++        }
++      />
++      {value.mode !== "live" || mixed("mode") ? (
++        <>
++          <SettingsRow
++            devicePreference
++            mixed={mixed("drawing")}
++            title={gt`Drawing`}
++            control={
++              <Switch
++                aria-label={gt`Drawing`}
++                checked={value.drawing}
++                onCheckedChange={(drawing) => change("drawing", drawing)}
++              />
++            }
++          />
++          <SettingsRow
++            devicePreference
++            mixed={mixed("effort")}
++            title={gt`Effort`}
++            control={
++              <Select
++                value={mixed("effort") ? null : value.effort}
++                onValueChange={(effort) => {
++                  if (effort) change("effort", effort);
++                }}
++              >
++                <SelectTrigger size="sm" aria-label={gt`Effort`}>
++                  <SelectValue placeholder={gt`Mixed`}>
++                    {mixed("effort") ? (
++                      gt`Mixed`
++                    ) : (
++                      <>{{ low: gt`Low`, medium: gt`Medium`, high: gt`High` }[value.effort]}</>
++                    )}
++                  </SelectValue>
++                </SelectTrigger>
++                <SelectPopup>
++                  <SelectItem value="low">
++                    <T>Low</T>
++                  </SelectItem>
++                  <SelectItem value="medium">
++                    <T>Medium</T>
++                  </SelectItem>
++                  <SelectItem value="high">
++                    <T>High</T>
++                  </SelectItem>
++                </SelectPopup>
++              </Select>
++            }
++          />
++          <SettingsRow
++            devicePreference
++            mixed={mixed("source")}
++            title={gt`Screen source`}
++            control={
++              <Select
++                value={mixed("source") ? null : value.source}
++                onValueChange={(source) => {
++                  if (source) change("source", source);
++                }}
++              >
++                <SelectTrigger size="sm" aria-label={gt`Screen source`}>
++                  <SelectValue placeholder={gt`Mixed`}>
++                    {mixed("source") ? (
++                      gt`Mixed`
++                    ) : (
++                      <>{{ display: gt`Display`, window: gt`Window` }[value.source]}</>
++                    )}
++                  </SelectValue>
++                </SelectTrigger>
++                <SelectPopup>
++                  <SelectItem value="display">
++                    <T>Display</T>
++                  </SelectItem>
++                  <SelectItem value="window">
++                    <T>Window</T>
++                  </SelectItem>
++                </SelectPopup>
++              </Select>
++            }
++          />
++        </>
++      ) : null}
++      <LiveConnectionSettings />
++    </SettingsSection>
 +  );
 +}
 diff --git a/apps/web/src/components/chat/liveCallResources.test.ts b/apps/web/src/components/chat/liveCallResources.test.ts
@@ -1358,52 +1713,100 @@ index 0000000000..d6c5ac938a
 +}
 diff --git a/apps/web/src/components/chat/livePreferences.ts b/apps/web/src/components/chat/livePreferences.ts
 new file mode 100644
-index 0000000000..65edef4ec7
+index 0000000000..2f0dbcb503
 --- /dev/null
 +++ b/apps/web/src/components/chat/livePreferences.ts
-@@ -0,0 +1,35 @@
-+import { defaultPreferences, type LivePreferences } from "./LiveOptions";
+@@ -0,0 +1,83 @@
++import type { EnvironmentId } from "@t3tools/contracts";
++import type { LivePreferences } from "./LiveOptions";
++
++export const defaultPreferences: LivePreferences = {
++  mode: "live",
++  access: "auto",
++  captions: true,
++  microphone: true,
++  drawing: false,
++  effort: "medium",
++  source: "display",
++  host: null,
++};
 +
 +const key = "t3.live.assistant.v1";
-+
-+export function readPreferences(): LivePreferences {
++type Overrides = Record<string, Partial<LivePreferences>>;
++function storedPreferences() {
 +  try {
-+    const stored = JSON.parse(
-+      localStorage.getItem(key) ?? "null",
-+    ) as Partial<LivePreferences> | null;
-+    if (!stored) return defaultPreferences;
-+    const { mode, captions, microphone, drawing, effort, source } = stored;
-+    if (
-+      (mode === "combined" || mode === "live" || mode === "skydive") &&
-+      typeof captions === "boolean" &&
-+      typeof microphone === "boolean" &&
-+      typeof drawing === "boolean" &&
-+      (effort === "medium" || effort === "low" || effort === "high") &&
-+      (source === "window" || source === "display")
-+    ) {
-+      return { mode, captions, microphone, drawing, effort, source, target: "" };
++    const parsed = JSON.parse(localStorage.getItem(key) ?? "{}") as Partial<LivePreferences> & {
++      overrides?: Overrides;
++    };
++    return { base: validPreferences(parsed), overrides: parsed.overrides ?? {} };
++  } catch {
++    return { base: { ...defaultPreferences }, overrides: {} as Overrides };
++  }
++}
++
++function validPreferences(value: Partial<LivePreferences>): LivePreferences {
++  return {
++    mode:
++      value.mode === "live" || value.mode === "skydive" || value.mode === "combined"
++        ? value.mode
++        : defaultPreferences.mode,
++    access:
++      value.access === "ask" || value.access === "full" || value.access === "view"
++        ? value.access
++        : "auto",
++    captions: typeof value.captions === "boolean" ? value.captions : defaultPreferences.captions,
++    microphone:
++      typeof value.microphone === "boolean" ? value.microphone : defaultPreferences.microphone,
++    drawing: typeof value.drawing === "boolean" ? value.drawing : defaultPreferences.drawing,
++    effort:
++      value.effort === "low" || value.effort === "medium" || value.effort === "high"
++        ? value.effort
++        : defaultPreferences.effort,
++    source:
++      value.source === "display" || value.source === "window"
++        ? value.source
++        : defaultPreferences.source,
++    host: typeof value.host === "string" && value.host ? (value.host as EnvironmentId) : null,
++  };
++}
++
++export function readPreferences(environmentId?: EnvironmentId): LivePreferences {
++  const { base, overrides } = storedPreferences();
++  return environmentId ? validPreferences({ ...base, ...overrides[environmentId] }) : base;
++}
++
++export function savePreferences(
++  value: LivePreferences,
++  environmentId?: EnvironmentId,
++  fields?: readonly (keyof LivePreferences)[],
++) {
++  try {
++    const changed = fields ?? (Object.keys(defaultPreferences) as (keyof LivePreferences)[]);
++    const { base, overrides } = storedPreferences();
++    if (environmentId) {
++      const next = { ...overrides[environmentId] };
++      for (const field of changed) Object.assign(next, { [field]: value[field] });
++      overrides[environmentId] = next;
++    } else {
++      for (const field of changed) Object.assign(base, { [field]: value[field] });
++
++      for (const override of Object.values(overrides)) {
++        for (const field of changed) delete override[field];
++      }
 +    }
++    localStorage.setItem(key, JSON.stringify({ ...base, overrides }));
 +  } catch {
 +    // Storage can be disabled in private windows.
 +  }
-+  return defaultPreferences;
-+}
-+
-+export function savePreferences(value: LivePreferences) {
-+  try {
-+    // Never restore a window ID or permission after a reload.
-+    localStorage.setItem(key, JSON.stringify({ ...value, target: "" }));
-+  } catch {
-+    // Preferences are still usable for this view.
-+  }
++  window.dispatchEvent(new Event("t3-live-preferences"));
 +}
 diff --git a/apps/web/src/components/chat/livePreview.test.ts b/apps/web/src/components/chat/livePreview.test.ts
 new file mode 100644
-index 0000000000..98eaa07aed
+index 0000000000..5b86a7f720
 --- /dev/null
 +++ b/apps/web/src/components/chat/livePreview.test.ts
 @@ -0,0 +1,90 @@
-+import { afterEach, expect, it, vi } from "vitest";
++import { afterEach, expect, it, vi } from "vite-plus/test";
 +import { drawInk, remotePreview } from "./livePreview";
 +
 +afterEach(() => vi.unstubAllGlobals());
@@ -1674,11 +2077,11 @@ index 0000000000..3f560f446e
 +}
 diff --git a/apps/web/src/components/chat/liveScreen.test.ts b/apps/web/src/components/chat/liveScreen.test.ts
 new file mode 100644
-index 0000000000..0a5f11148d
+index 0000000000..388b4685d2
 --- /dev/null
 +++ b/apps/web/src/components/chat/liveScreen.test.ts
 @@ -0,0 +1,111 @@
-+import { expect, it, vi } from "vitest";
++import { expect, it, vi } from "vite-plus/test";
 +import { setupScreen, waitForIce } from "./liveScreen";
 +
 +function fixture() {
@@ -1946,7 +2349,7 @@ index 0000000000..78de99f3b0
 +}
 diff --git a/apps/web/src/components/chat/liveSkydive.ts b/apps/web/src/components/chat/liveSkydive.ts
 new file mode 100644
-index 0000000000..47210c36d2
+index 0000000000..6b8d4ba4c6
 --- /dev/null
 +++ b/apps/web/src/components/chat/liveSkydive.ts
 @@ -0,0 +1,235 @@
@@ -2019,7 +2422,7 @@ index 0000000000..47210c36d2
 +  function flush(): SkydiveFrame[] {
 +    const results: SkydiveFrame[] = [];
 +    let modifiers: string[] = [];
-+    while (pending.length && (pending[0].result || pending[0].cancelled)) {
++    while (pending[0]?.result || pending[0]?.cancelled) {
 +      const item = pending.shift()!;
 +      byId.delete(item.id);
 +      if (item.result) {
@@ -2063,7 +2466,7 @@ index 0000000000..47210c36d2
 +        if (update.op === "cancelled") {
 +          const item = byId.get(commandId);
 +          if (item) {
-+            item.result = undefined;
++            delete item.result;
 +            item.cancelled = true;
 +          }
 +          if (!item) seen.add(commandId);
@@ -2166,7 +2569,7 @@ index 0000000000..47210c36d2
 +      )
 +        downstream.push(error("Invalid or duplicate command result"));
 +      else {
-+        item.modifiers = event.held_modifiers as string[] | undefined;
++        item.modifiers = (event.held_modifiers as string[] | undefined) ?? [];
 +        item.result = {
 +          command_id: item.id,
 +          status: event.status,
@@ -2185,16 +2588,491 @@ index 0000000000..47210c36d2
 +  }
 +  return { fromProvider, fromClient };
 +}
+diff --git a/apps/web/src/components/chat/useLiveCallShortcut.ts b/apps/web/src/components/chat/useLiveCallShortcut.ts
+new file mode 100644
+index 0000000000..8be8d586b9
+--- /dev/null
++++ b/apps/web/src/components/chat/useLiveCallShortcut.ts
+@@ -0,0 +1,67 @@
++import type { ResolvedKeybindingsConfig } from "@t3tools/contracts";
++import { useEffect, useRef } from "react";
++
++import { isCommandPaletteOpen } from "../../commandPaletteBus";
++import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindings";
++import { getTerminalFocusOwner } from "../../lib/terminalFocus";
++
++type LiveCallShortcutInput = {
++  keybindings: ResolvedKeybindingsConfig;
++  terminalOpen: boolean;
++  modelPickerOpen: boolean;
++  disabled: boolean;
++  toggle: () => void;
++};
++
++export function useLiveCallShortcut(input: LiveCallShortcutInput | undefined): string | null {
++  const current = useRef(input);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed input to the window listener
++  useEffect(() => {
++    current.current = input;
++  });
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- owns the window keyboard listener
++  useEffect(() => {
++    const onKeyDown = (event: KeyboardEvent) => {
++      const active = current.current;
++      if (
++        !active ||
++        active.disabled ||
++        event.defaultPrevented ||
++        event.repeat ||
++        event.isComposing ||
++        event.keyCode === 229 ||
++        isCommandPaletteOpen() ||
++        (event.target instanceof Element && event.target.closest("[data-keybinding-capture]"))
++      )
++        return;
++
++      const command = resolveShortcutCommand(event, active.keybindings, {
++        matchCommand: (candidate) => candidate === "composer.liveCall",
++        readContext: () => ({
++          terminalFocus: getTerminalFocusOwner() !== null,
++          terminalOpen: active.terminalOpen,
++          modelPickerOpen: active.modelPickerOpen,
++        }),
++      });
++      if (command !== "composer.liveCall") return;
++      if (
++        [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open]')].some(
++          (dialog) => dialog.getClientRects().length > 0,
++        )
++      )
++        return;
++      event.preventDefault();
++      event.stopPropagation();
++      active.toggle();
++    };
++    window.addEventListener("keydown", onKeyDown, true);
++    return () => window.removeEventListener("keydown", onKeyDown, true);
++  }, []);
++
++  return input
++    ? shortcutLabelForCommand(input.keybindings, "composer.liveCall", {
++        context: { terminalFocus: false, terminalOpen: input.terminalOpen },
++      })
++    : null;
++}
+diff --git a/apps/web/src/components/settings/KeybindingsSettings.logic.ts b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
+index 6e64495e47..d5fac63d86 100644
+--- a/apps/web/src/components/settings/KeybindingsSettings.logic.ts
++++ b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
+@@ -494,6 +494,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
+   "composer.sendAndNewThread": msg("Composer: Send and Start New Thread"),
+   "composer.sendAndNextThread": msg("Composer: Send and Go to Next Thread"),
+   "composer.dictation": msg("Composer: Start or Finish Dictation"),
++  "composer.liveCall": msg("Composer: Toggle Live Call"),
+   "thread.steerQueuedMessage": msg("Queue: Send First Queued Message"),
+   "thread.editQueuedMessage": msg("Queue: Edit Last Queued Message"),
+   "thread.copyReference": msg("Copy Link: Right Panel or Thread"),
+diff --git a/apps/web/src/components/settings/LiveConnectionSettings.tsx b/apps/web/src/components/settings/LiveConnectionSettings.tsx
+new file mode 100644
+index 0000000000..27f94e8ba9
+--- /dev/null
++++ b/apps/web/src/components/settings/LiveConnectionSettings.tsx
+@@ -0,0 +1,338 @@
++import {
++  AuthProvidersManageScope,
++  isSecretReference,
++  isLiveBaseUrl,
++  LIVE_MODEL_PATTERN,
++  type SettingsSecretValue,
++} from "@t3tools/contracts";
++import { useGT } from "gt-react";
++import { useRef, useState } from "react";
++
++import type { EnvironmentPresentation } from "../../state/environments";
++import { liveProbe } from "../../state/live";
++import { serverEnvironment } from "../../state/server";
++import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
++import { useAtomCommand } from "../../state/use-atom-command";
++import { Button } from "../ui/button";
++import { Input } from "../ui/input";
++import { Label } from "../ui/label";
++import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
++import { SecretSourceInput, useSecretSources } from "./SecretSourceInput";
++import { SettingsRow, useSettingsControlLock } from "./settingsLayout";
++import { useOptionalSettingsScope } from "./SettingsScopeContext";
++
++export function LiveConnectionSettings() {
++  const gt = useGT();
++  const scope = useOptionalSettingsScope();
++  const { writable: unlocked } = useSettingsControlLock({
++    serverScoped: true,
++    settingKeys: ["liveAssistant"],
++  });
++  const connected = scope?.connectedEnvironments ?? [];
++  const writable = useEnvironmentsWithScope(connected, AuthProvidersManageScope);
++  const targetIds = new Set(scope?.targets.map((target) => target.environmentId) ?? []);
++  const eligible = connected.filter(
++    (environment) =>
++      targetIds.has(environment.environmentId) &&
++      writable.has(environment.environmentId) &&
++      environment.serverConfig?.environment.capabilities.liveAssistant === true &&
++      environment.serverConfig.settings.liveAssistant !== undefined,
++  );
++  const skipped = (scope?.environments ?? []).filter(
++    (environment) =>
++      !eligible.some((candidate) => candidate.environmentId === environment.environmentId),
++  );
++  return (
++    <SettingsRow
++      serverScoped
++      settingKeys={["liveAssistant"]}
++      title={gt`Provider connection`}
++      description={gt`Use server environment variables or save a gateway URL and API key.`}
++    >
++      <div className="grid gap-2">
++        <p className="text-xs text-muted-foreground">
++          {gt`Eligible machines:`} {eligible.map((e) => e.label).join(", ") || gt`None`}
++        </p>
++        {skipped.length > 0 && (
++          <p className="text-xs text-muted-foreground">
++            {gt`Skipped (offline, unsupported, or insufficient permission):`}{" "}
++            {skipped.map((e) => e.label).join(", ")}
++          </p>
++        )}
++        {unlocked && eligible.length > 0 && (
++          <ConnectionForm
++            key={eligible.map((e) => e.environmentId).join("|")}
++            environments={eligible}
++          />
++        )}
++      </div>
++    </SettingsRow>
++  );
++}
++
++function ConnectionForm({ environments }: { environments: readonly EnvironmentPresentation[] }) {
++  const gt = useGT();
++  const first = environments[0]!;
++  const sources = useSecretSources(first.environmentId);
++  const saved = environments.map((e) => e.serverConfig!.settings.liveAssistant);
++  const snapshot = JSON.stringify(saved);
++  const mixed =
++    new Set(saved.map(({ apiKey: _apiKey, ...config }) => JSON.stringify(config))).size > 1;
++  const [baseline, setBaseline] = useState(snapshot);
++  const [formId, setFormId] = useState(0);
++  const savedKey = saved[0]!.apiKey;
++  const initialKey: SettingsSecretValue =
++    environments.length === 1 && isSecretReference(savedKey) ? savedKey : "";
++  const [draft, setDraft] = useState(() => ({
++    ...saved[0]!,
++    apiKey: initialKey as SettingsSecretValue,
++  }));
++  const [replace, setReplace] = useState(false);
++  const [keyValid, setKeyValid] = useState(true);
++  const [busy, setBusy] = useState(false);
++  const [message, setMessage] = useState("");
++  const [results, setResults] = useState<readonly string[]>([]);
++  const revision = useRef(0);
++  const current = useRef(snapshot);
++  current.current = snapshot;
++  const update = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
++  const probe = useAtomCommand(liveProbe, { reportFailure: false });
++  const stale = baseline !== snapshot;
++  const key = typeof draft.apiKey === "string" ? draft.apiKey.trim() : draft.apiKey;
++  const canKeep = saved.every(
++    (value) =>
++      value.source === "custom" && value.baseUrl === draft.baseUrl.trim() && value.apiKey !== "",
++  );
++  const reusedReference =
++    typeof key !== "string" &&
++    saved.some(
++      (value) =>
++        value.baseUrl !== draft.baseUrl.trim() &&
++        JSON.stringify(value.apiKey) === JSON.stringify(key),
++    );
++  const canSave =
++    !stale &&
++    (!mixed || replace) &&
++    (draft.source === "env" || (keyValid && !reusedReference)) &&
++    LIVE_MODEL_PATTERN.test(draft.liveModel.trim()) &&
++    LIVE_MODEL_PATTERN.test(draft.screenModel.trim()) &&
++    (draft.source === "env" || (isLiveBaseUrl(draft.baseUrl.trim()) && (key !== "" || canKeep)));
++  const edit = (patch: Partial<typeof draft>) => {
++    revision.current++;
++    setMessage("");
++    setDraft((previous) => ({ ...previous, ...patch }));
++  };
++  const reset = () => {
++    revision.current++;
++    setBaseline(snapshot);
++    setDraft({ ...saved[0]!, apiKey: initialKey });
++    setFormId((id) => id + 1);
++    setReplace(false);
++    setKeyValid(true);
++    setMessage("");
++    setResults([]);
++  };
++  const save = async () => {
++    if (!canSave || busy) return;
++    const attempt = ++revision.current;
++    setBusy(true);
++    setMessage("");
++    setResults([]);
++    const outcomes = await Promise.all(
++      environments.map(async (environment, index) => {
++        if (!readEnvironmentScope(environment.environmentId, AuthProvidersManageScope)) return null;
++        const next = {
++          source: draft.source,
++          baseUrl: draft.source === "env" ? "" : draft.baseUrl.trim(),
++          apiKey: draft.source === "env" ? "" : key === "" ? saved[index]!.apiKey : key,
++          liveModel: draft.liveModel.trim(),
++          screenModel: draft.screenModel.trim(),
++        };
++        const result = await update({
++          environmentId: environment.environmentId,
++          input: { patch: { liveAssistant: next } },
++        }).catch(() => null);
++        if (result?._tag !== "Success") return null;
++        const actual = result.value.liveAssistant;
++        return actual?.source === next.source &&
++          actual.baseUrl === next.baseUrl &&
++          actual.liveModel === next.liveModel &&
++          actual.screenModel === next.screenModel &&
++          (next.source === "env" ||
++            (actual.apiKey !== "" &&
++              (typeof next.apiKey === "string" ||
++                JSON.stringify(actual.apiKey) === JSON.stringify(next.apiKey))))
++          ? actual
++          : null;
++      }),
++    );
++    setBusy(false);
++    if (attempt !== revision.current) return;
++    const failed = environments.filter((_, i) => !outcomes[i]);
++    if (failed.length) {
++      setMessage(
++        gt`Could not save on ${{ machines: failed.map((e) => e.label).join(", ") }}. Check these connections.`,
++      );
++      return;
++    }
++    const actual = outcomes[0]!;
++    setBaseline(JSON.stringify(outcomes));
++    setDraft({
++      ...actual,
++      apiKey: environments.length === 1 && isSecretReference(actual.apiKey) ? actual.apiKey : "",
++    });
++    setReplace(false);
++    setFormId((id) => id + 1);
++    setMessage(gt`Connection settings saved.`);
++  };
++  const test = async () => {
++    if (busy || stale) return;
++    const attempt = ++revision.current;
++    const before = snapshot;
++    setBusy(true);
++    const outcomes = await Promise.all(
++      environments.map(async (environment) => {
++        if (!readEnvironmentScope(environment.environmentId, AuthProvidersManageScope))
++          return `${environment.label}: ${gt`Permission denied`}`;
++        const result = await probe({ environmentId: environment.environmentId, input: {} }).catch(
++          () => null,
++        );
++        if (result?._tag !== "Success")
++          return `${environment.label}: ${gt`Could not test the connection`}`;
++        const value = result.value;
++        return [
++          environment.label,
++          value.ok ? gt`Connected` : gt`Failed`,
++          value.message,
++          value.baseUrl,
++          value.models.join(", "),
++        ]
++          .filter(Boolean)
++          .join(" · ");
++      }),
++    );
++    setBusy(false);
++    if (attempt === revision.current && current.current === before) setResults(outcomes);
++  };
++  return (
++    <fieldset disabled={busy} className="grid min-w-0 gap-2.5">
++      {mixed && !replace && (
++        <div className="grid gap-2">
++          <p className="text-xs text-muted-foreground">{gt`These machines have different connection settings.`}</p>
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            onClick={() => setReplace(true)}
++          >{gt`Replace settings on these machines`}</Button>
++        </div>
++      )}
++      <Label htmlFor="live-source">{gt`Connection source`}</Label>
++      <Select
++        value={draft.source}
++        onValueChange={(value) => {
++          if (value === "env" || value === "custom") edit({ source: value });
++        }}
++      >
++        <SelectTrigger id="live-source">
++          <SelectValue>
++            {draft.source === "env" ? gt`Environment variables` : gt`Custom`}
++          </SelectValue>
++        </SelectTrigger>
++        <SelectPopup>
++          <SelectItem value="env">{gt`Environment variables`}</SelectItem>
++          <SelectItem value="custom">{gt`Custom`}</SelectItem>
++        </SelectPopup>
++      </Select>
++      {draft.source === "env" ? (
++        <p className="text-xs text-muted-foreground">{gt`Uses T3_LIVE_BASE_URL and T3_LIVE_API_KEY, or RAWROUTE_BASE_URL and RAWROUTE_API_KEY.`}</p>
++      ) : (
++        <>
++          <Label htmlFor="live-base-url">{gt`Base URL`}</Label>
++          <Input
++            id="live-base-url"
++            placeholder="https://gateway.example.com/v1"
++            value={draft.baseUrl}
++            onChange={(event) => edit({ baseUrl: event.target.value })}
++          />
++          <Label htmlFor="live-api-key">{gt`API key`}</Label>
++          <SecretSourceInput
++            key={formId}
++            id="live-api-key"
++            aria-label={gt`API key`}
++            value={draft.apiKey}
++            sources={environments.length === 1 ? sources : []}
++            environmentId={environments.length === 1 ? first.environmentId : undefined}
++            configured={canKeep}
++            onChange={(event) => edit({ apiKey: event.target.value })}
++            onSecretChange={(secret) => edit({ apiKey: secret ?? "" })}
++            onValidityChange={setKeyValid}
++          />
++          <p className="text-xs text-muted-foreground">
++            {reusedReference
++              ? gt`Choose a different secret for the new URL.`
++              : canKeep
++                ? gt`Leave blank to keep each machine’s saved key.`
++                : gt`Include the API path, usually /v1. Use HTTPS or local HTTP. A new URL requires a new key.`}
++          </p>
++          {environments.length > 1 && (
++            <p className="text-xs text-muted-foreground">{gt`New keys go to every listed recipient. Select one environment to choose a secret provider.`}</p>
++          )}
++        </>
++      )}
++      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
++        <div className="grid min-w-0 gap-1.5">
++          <Label htmlFor="live-model">{gt`Live model`}</Label>
++          <Input
++            id="live-model"
++            value={draft.liveModel}
++            onChange={(event) => edit({ liveModel: event.target.value })}
++          />
++        </div>
++        <div className="grid min-w-0 gap-1.5">
++          <Label htmlFor="live-screen-model">{gt`Screen model`}</Label>
++          <Input
++            id="live-screen-model"
++            value={draft.screenModel}
++            onChange={(event) => edit({ screenModel: event.target.value })}
++          />
++        </div>
++      </div>
++      {stale && !busy && (
++        <p className="text-xs text-muted-foreground">
++          {gt`Settings changed on a machine. Reload before saving.`}{" "}
++          <Button type="button" variant="outline" size="sm" onClick={reset}>{gt`Reload`}</Button>
++        </p>
++      )}
++      <div className="flex flex-wrap gap-2">
++        <Button type="button" size="sm" disabled={!canSave} onClick={() => void save()}>
++          {environments.length === 1
++            ? gt`Save connection`
++            : gt`Apply to ${{ count: environments.length }} machines`}
++        </Button>
++        <Button
++          type="button"
++          size="sm"
++          variant="outline"
++          disabled={stale}
++          onClick={() => void test()}
++        >
++          {environments.length === 1 ? gt`Test saved connection` : gt`Test saved connections`}
++        </Button>
++      </div>
++      {message && (
++        <p role="status" className="text-xs text-muted-foreground">
++          {message}
++        </p>
++      )}
++      {results.map((result, index) => (
++        <p
++          key={environments[index]!.environmentId}
++          className="text-xs wrap-anywhere text-muted-foreground"
++        >
++          {result}
++        </p>
++      ))}
++    </fieldset>
++  );
++}
+diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
+index f2e59f43d5..c338cd113b 100644
+--- a/apps/web/src/components/settings/VoiceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
+@@ -1,3 +1,4 @@
++import { LiveOptions } from "../chat/LiveOptions";
+ import { ReadAloudSettingsSection } from "./ReadAloudSettingsSection";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { m } from "~/i18n/messages";
+@@ -1526,6 +1527,7 @@ export function VoiceSettingsPanel() {
+         "speech-correction-word": cleanupEnabled ? undefined : "speech-post-processing",
+       }}
+     >
++      <LiveOptions />
+       <SettingsSection id="voice-transcription" title={gt`Transcription`}>
+         <SettingsRow
+           {...setting("voice-transcription-destination")}
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index f0605f10db..9fd670c31e 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -668,6 +668,12 @@ const SETTINGS_SEARCH_ITEMS = [
+     fastWorktreeCheckoutOnly: true,
+     searchTerms: [msg("beta fast worktree checkout clone apfs copy-on-write cache macos speed")],
+   },
++  {
++    id: "live-assistant",
++    title: msg("Live Assistant"),
++    to: "/settings/voice",
++    searchTerms: [msg("call phone skydive realtime screen share provider gateway base URL API key secret environment")],
++  },
+   {
+     id: "voice-transcription-destination",
+     title: msg("Transcribe with"),
 diff --git a/apps/web/src/state/live.ts b/apps/web/src/state/live.ts
 new file mode 100644
-index 0000000000..90d532cff9
+index 0000000000..941ec8ab95
 --- /dev/null
 +++ b/apps/web/src/state/live.ts
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,34 @@
 +import { WS_METHODS } from "@t3tools/contracts";
 +import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
 +import { connectionAtomRuntime } from "../connection/runtime";
 +
++export const liveProbe = createEnvironmentRpcCommand(connectionAtomRuntime, {
++  label: "environment-data:live:probe",
++  tag: WS_METHODS.liveProbe,
++});
++export const liveDelegate = createEnvironmentRpcCommand(connectionAtomRuntime, {
++  label: "environment-data:live:delegate",
++  tag: WS_METHODS.liveDelegate,
++});
++export const liveReply = createEnvironmentRpcCommand(connectionAtomRuntime, {
++  label: "environment-data:live:reply",
++  tag: WS_METHODS.liveReply,
++});
 +export const liveStart = createEnvironmentRpcCommand(connectionAtomRuntime, {
 +  label: "environment-data:live:start",
 +  tag: WS_METHODS.liveStart,

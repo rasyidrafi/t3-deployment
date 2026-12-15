@@ -11,7 +11,7 @@ ENV VITE_HOSTED_APP_CHANNEL=latest
 RUN --mount=type=bind,source=.upstream,target=/src,rw \
     --mount=type=cache,id=t3-web-pnpm,target=/pnpm/store \
     pnpm --filter '@t3tools/scripts...' --filter '@t3tools/web...' install --store-dir=/pnpm/store --frozen-lockfile --ignore-scripts \
-    && APP_VERSION="$(node -p "require('./.t3-source.json').version")" pnpm --filter @t3tools/web build \
+    && APP_VERSION="$(node -p "require('./.t3-source.json').release || require('./.t3-source.json').version")" pnpm --filter @t3tools/web build \
     && node scripts/apply-web-brand-assets.ts --channel latest \
     && cp -R apps/web/dist /out \
     && cp .t3-source.json /out/version.json

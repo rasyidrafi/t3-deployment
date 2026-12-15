@@ -110,11 +110,35 @@ For a relay rollback, review database compatibility, select the previous pin and
 
 ## Live voice on a linked machine
 
-The web client and the linked T3 server both need the Live patches. On the linked machine, run `scripts/prepare-upstream` from this checkout, then in `.upstream` run `pnpm install --frozen-lockfile` and `pnpm --filter t3 run build:bundle`. Start `node apps/server/dist/bin.mjs` with the same connection arguments as the machine's existing T3 server. An unmodified upstream CLI lacks the Live RPCs.
+### Installing 0.1.16b
 
-Set `RAWROUTE_BASE_URL` (HTTPS URL ending in `/v1`) and `RAWROUTE_API_KEY` in the linked server's private environment. Use a key in the intended RawRoute workspace with an enabled Codex OAuth account and no spend cap. Never put the key in Vite variables or the web image.
+The hosted web app and the linked machine both need the Live patches. The private [0.1.16b release](https://github.com/rasyidrafi/t3-deployment/releases/tag/v0.1.16b) includes the server, matching client assets, checksum and installer. The upstream runtime version remains 0.1.16 for compatibility with the official installer and dotfiles. Check the separate `release` field in `/version.json` to identify this build. The official CLI updater downloads upstream builds only.
 
-Open a saved thread in the patched web client over HTTPS or localhost. Use **Live settings** beside the phone button. Settings stay on this device. No window ID or action approval is saved.
+On a linked Linux host with Node.js 26, an existing T3 0.1.16 user service on 127.0.0.1:3773 and GitHub CLI access to this repository, run the following from a terminal outside T3. Finish any active work first. Installing restarts that machine’s T3 service.
+
+```sh
+mkdir -p ~/.local/share/t3-deployment/downloads/0.1.16b
+cd ~/.local/share/t3-deployment/downloads/0.1.16b
+gh release download v0.1.16b --repo rasyidrafi/t3-deployment --clobber
+bash install-live-release
+curl -fsS http://127.0.0.1:3773/version.json
+```
+
+Use `bash install-live-release --stage` to verify and extract first without restarting. Activation reuses the installed platform dependencies and the existing my-opencode environment loader when present. It rolls back the systemd override on startup failure. To return to the previous service after a successful first installation, remove `~/.config/systemd/user/t3code.service.d/zz-live-release.conf`, then run `systemctl --user daemon-reload && systemctl --user restart t3code.service`.
+
+### Configuring calls
+
+Open **Settings → Voice → Live Assistant** with **All projects** selected. Pick a single environment or **All environments** in the page header. Preferences apply in this browser. **Call with** chooses the machine handling the gateway and optional computer window. The default follows the thread. A different calling machine forwards coding requests to the original thread and receives the answer over the existing T3 connections.
+
+**Provider connection** lists the machines that will receive a save. Offline, unsupported and unauthorized machines are skipped. Use a compatible gateway with Live V3 or Skydive signaling. For RawRoute, choose a workspace key with an enabled Codex OAuth account and no spend cap.
+
+- **Environment variables** reads the server’s `T3_LIVE_BASE_URL` and `T3_LIVE_API_KEY` together. If neither is defined it uses `RAWROUTE_BASE_URL` and `RAWROUTE_API_KEY`. Saving this mode clears custom credentials.
+- **Custom** accepts an HTTPS API base including its path, usually `/v1`, or local HTTP. Enter a key for the listed machines or select one machine to use a T3 secret provider. Leave the replacement blank to keep each saved key at its existing URL. Never put credentials in Vite variables.
+- **Test saved connection** checks the gateway’s `realtime/capabilities` endpoint without opening a call. It cannot verify account entitlement or live media.
+
+Use the phone in a saved thread or press **Ctrl+Alt+V** (**⌘⌥V** on Mac) to start or end a call. Rebind **Composer: Toggle Live Call** under **Settings → Keybindings**. Dictation stays on its separate shortcut.
+
+**Auto** sends coding tasks immediately and asks before window clicks. **Ask** also confirms tasks. **Full access** automatically sends tasks and permits supported clicks in the selected window. **View only** prevents both. The thread retains its own execution permissions. Browser media permissions and window selection are separate. Preferences take effect on the next call.
 
 | Mode | What happens |
 |---|---|
@@ -128,4 +152,4 @@ Each call uses one media peer and one server control socket to RawRoute. The exi
 
 To make windows available on a trusted linked host, install CUA Driver on the server PATH, start its daemon in the desktop session and set `T3_LIVE_COMPUTER=1` for the T3 server. This grants clients with both environment maintenance and orchestration operate permissions access to the window list and, during Skydive, window captures and targeted input. Leave it unset on hosts where those clients should not have desktop access.
 
-Select **Window**, press **Refresh** and choose the window before starting. The client requests at most one snapshot per second over the existing T3 connection, then encodes those frames into the same Skydive video track. Check the marked point before choosing **Allow once** or **Deny**. Only single and double clicks are supported. The driver rechecks the window identity and image size, but content can still change before a click. Check the result before retrying an unverified action. End the call to release capture.
+Select **Window** in settings. Choose a window when starting or switching to Skydive. The client requests at most one snapshot per second over the existing T3 connection, then encodes those frames into the same Skydive video track. In Ask or Auto, check the marked point before choosing **Allow once** or **Deny**. Only single and double clicks are supported. The driver rechecks the window identity and image size, but content can still change before a click. Check the result before retrying an unverified action. End the call to release capture.
