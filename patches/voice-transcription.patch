@@ -1,0 +1,1961 @@
+diff --git a/apps/server/src/environment/ServerEnvironment.ts b/apps/server/src/environment/ServerEnvironment.ts
+index 05c2440..9525a49 100644
+--- a/apps/server/src/environment/ServerEnvironment.ts
++++ b/apps/server/src/environment/ServerEnvironment.ts
+@@ -296,6 +296,7 @@ export const make = Effect.gen(function* () {
+       npmReleaseLookup: true,
+       voiceTranscription: isSpeechPlatformSupported(hostPlatform, hostArchitecture, hostLibc),
+       cloudVoiceTranscription: true,
++      openAiRealtimeTranscription: true,
+       voicePcm16: true,
+       ...(serverSelfUpdate === null ? {} : { serverSelfUpdate }),
+       ...(serverInstallation === null ? {} : { serverInstallation }),
+diff --git a/apps/server/src/speech/CloudSpeech.ts b/apps/server/src/speech/CloudSpeech.ts
+index b0b3ac1..7e4ab0f 100644
+--- a/apps/server/src/speech/CloudSpeech.ts
++++ b/apps/server/src/speech/CloudSpeech.ts
+@@ -31,6 +31,7 @@ import * as Stream from "effect/Stream";
+ import * as Layer from "effect/Layer";
+ import * as Redacted from "effect/Redacted";
+ import * as Schema from "effect/Schema";
++import type * as Scope from "effect/Scope";
+ import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
+ import { isEncodableFormat, MAX_SYNTHESIS_BYTES, streamingMp3Encoder } from "./synthesisAudio.ts";
+@@ -38,7 +39,12 @@ import * as ServerSettings from "../serverSettings.ts";
+ import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
+ import { applySpeechAliases, speechRecognitionWords } from "./customWords.ts";
+ import { removeSpeechFillerWords } from "./fillerWords.ts";
+-import { decodeSpeechPcm, SpeechInvalidAudioError } from "./SpeechService.ts";
++import {
++  decodeSpeechPcm,
++  SpeechInvalidAudioError,
++  type SpeechStreamWire,
++} from "./SpeechService.ts";
++import { connectOpenAIRealtime, type OpenAIRealtimeStream } from "./OpenAIRealtimeTranscription.ts";
+ import { alignedWords, mp3Duration, type CharacterAlignment } from "./synthesisTimings.ts";
+ 
+ const isSynthesisError = Schema.is(SpeechSynthesisError);
+@@ -313,6 +319,10 @@ export class CloudSpeech extends Context.Service<
+       provider: CloudSpeechProvider,
+       key: Redacted.Redacted<string> | SecretReference | null,
+     ) => Effect.Effect<void, ServerSettingsError>;
++    readonly startOpenAIRealtime: (
++      options: SpeechTranscriptionOptions,
++      wire: SpeechStreamWire,
++    ) => Effect.Effect<OpenAIRealtimeStream, CloudSpeechError, Scope.Scope>;
+     readonly transcribe: (
+       provider: CloudSpeechProvider,
+       pcm: Uint8Array,
+@@ -799,6 +809,24 @@ export const layer = Layer.effect(
+         },
+       });
+     });
++    const startOpenAIRealtime = Effect.fn("CloudSpeech.startOpenAIRealtime")(function* (
++      options: SpeechTranscriptionOptions,
++      wire: SpeechStreamWire,
++    ) {
++      const fail = (reason: CloudSpeechError["reason"]) =>
++        new CloudSpeechError({ provider: "openai", reason });
++      if (options.speechTranslateToEnglish) return yield* fail("model-unavailable");
++      const openaiCredential = credentials.pipe(
++        Effect.map(({ openai }) => openai),
++        Effect.mapError(() => fail("unavailable")),
++      );
++      const source = yield* openaiCredential;
++      const key = yield* resolveKey(source, fail);
++      const current = yield* openaiCredential;
++      if (!source || !current || !sameCredential(source, current))
++        return yield* fail(current ? "key-changed" : "missing-key");
++      return yield* connectOpenAIRealtime(key, options, wire);
++    });
+     const transcribe = Effect.fn("CloudSpeech.transcribe")(
+       function* (
+         provider: CloudSpeechProvider,
+@@ -873,6 +901,14 @@ export const layer = Layer.effect(
+           }),
+         ),
+     );
+-    return CloudSpeech.of({ configured, models, setKey, transcribe, synthesisModels, stream });
++    return CloudSpeech.of({
++      configured,
++      models,
++      setKey,
++      startOpenAIRealtime,
++      transcribe,
++      synthesisModels,
++      stream,
++    });
+   }),
+ );
+diff --git a/apps/server/src/speech/OpenAIRealtimeTranscription.ts b/apps/server/src/speech/OpenAIRealtimeTranscription.ts
+new file mode 100644
+index 0000000..77f6198
+--- /dev/null
++++ b/apps/server/src/speech/OpenAIRealtimeTranscription.ts
+@@ -0,0 +1,266 @@
++import { WebSocket } from "@effect/platform-node/NodeWS";
++import {
++  CloudSpeechError,
++  type SpeechStreamText,
++  type SpeechTranscriptionOptions,
++} from "@t3tools/contracts";
++import { cloudSpeechLanguages, effectiveSpeechLanguage } from "@t3tools/shared/speech";
++import * as Deferred from "effect/Deferred";
++import * as Effect from "effect/Effect";
++import * as Queue from "effect/Queue";
++import * as Schema from "effect/Schema";
++import * as Socket from "effect/socket/Socket";
++import { applySpeechAliases, speechRecognitionWords } from "./customWords.ts";
++import { removeSpeechFillerWords } from "./fillerWords.ts";
++import { decodeSpeechPcm, type SpeechStreamWire } from "./SpeechService.ts";
++
++const REALTIME_URL = "wss://api.openai.com/v1/realtime?intent=transcription";
++const MODEL = "gpt-live-transcribe";
++const RATE = 24_000;
++const MIN_COMMIT_SAMPLES = RATE / 10;
++const MAX_TRANSCRIPT_LENGTH = 100_000;
++const SOCKET_BUFFER_LIMIT = 512 * 1024;
++
++const unavailable = () => new CloudSpeechError({ provider: "openai", reason: "unavailable" });
++
++const InputSettings = Schema.Struct({
++  format: Schema.Struct({ type: Schema.Literal("audio/pcm"), rate: Schema.Literal(RATE) }),
++  transcription: Schema.Struct({ model: Schema.Literal(MODEL) }),
++  turn_detection: Schema.Null,
++});
++const isConfigured = Schema.is(
++  Schema.Struct({
++    type: Schema.Literal("transcription"),
++    audio: Schema.Struct({ input: InputSettings }),
++  }),
++);
++const decodeEvent = Schema.decodeUnknownSync(
++  Schema.fromJsonString(
++    Schema.Struct({
++      type: Schema.String,
++      session: Schema.optionalKey(Schema.Unknown),
++      item_id: Schema.optionalKey(Schema.String),
++      content_index: Schema.optionalKey(Schema.Int),
++      delta: Schema.optionalKey(Schema.String),
++      transcript: Schema.optionalKey(Schema.String),
++    }),
++  ),
++);
++
++// Output positions advance by two thirds of an input sample. Keep the previous
++// sample and phase across frames so a WebSocket boundary cannot add or drop audio.
++function pcm24kEncoder() {
++  let previous = 0;
++  let phase = 3;
++  return {
++    encode(samples: Float32Array) {
++      const output = Buffer.alloc(Math.ceil(samples.length * 1.5) * 2);
++      let offset = 0;
++      for (const sample of samples) {
++        while (phase <= 3) {
++          const value = previous + ((sample - previous) * phase) / 3;
++          output.writeInt16LE(Math.round(value * (value < 0 ? 32768 : 32767)), offset);
++          offset += 2;
++          phase += 2;
++        }
++        previous = sample;
++        phase -= 3;
++      }
++      return output.subarray(0, offset);
++    },
++    tail() {
++      const output = Buffer.alloc(2);
++      output.writeInt16LE(Math.round(previous * (previous < 0 ? 32768 : 32767)));
++      return output;
++    },
++  };
++}
++
++export const connectOpenAIRealtime = Effect.fn("CloudSpeech.connectOpenAIRealtime")(function* (
++  key: string,
++  options: SpeechTranscriptionOptions,
++  wire: SpeechStreamWire,
++) {
++  let transport: WebSocket | undefined;
++  const socket = yield* Socket.fromWebSocket(
++    Effect.acquireRelease(
++      Effect.try({
++        try: () => {
++          const ws = new WebSocket(REALTIME_URL, {
++            headers: { Authorization: `Bearer ${key}` },
++            followRedirects: false,
++            maxPayload: SOCKET_BUFFER_LIMIT,
++          });
++          // A failed handshake can emit before the Effect socket attaches its own listener.
++          ws.on("error", () => undefined);
++          transport = ws;
++          return ws;
++        },
++        catch: () =>
++          new Socket.SocketError({
++            reason: new Socket.SocketOpenError({ kind: "Unknown", cause: unavailable() }),
++          }),
++      }),
++      (ws) => Effect.sync(() => ws.terminate()),
++    ),
++    { openTimeout: "10 seconds", disableReconnects: true },
++  );
++  return yield* startOpenAIRealtime(socket, options, wire, () => transport?.bufferedAmount ?? 0);
++});
++
++export const startOpenAIRealtime = Effect.fn("CloudSpeech.startOpenAIRealtime")(function* (
++  socket: Socket.Socket,
++  options: SpeechTranscriptionOptions,
++  wire: SpeechStreamWire,
++  bufferedAmount: () => number = () => 0,
++) {
++  const ready = yield* Deferred.make<void, CloudSpeechError>();
++  const final = yield* Deferred.make<string, CloudSpeechError>();
++  const failure = yield* Deferred.make<never, CloudSpeechError>();
++  const partials = yield* Queue.sliding<SpeechStreamText>(1);
++  const language = effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
++  const keywords = speechRecognitionWords(
++    options.speechHints,
++    options.speechCustomWords.map(({ term }) => term),
++  ).filter((term) => !/[<>\r\n]/.test(term));
++  const postprocess = (text: string) => {
++    const corrected = applySpeechAliases(text, options.speechCustomWords);
++    return (
++      options.speechRemoveFillerWords
++        ? removeSpeechFillerWords(corrected, language, options.speechCorrectionWord)
++        : corrected
++    ).trim();
++  };
++
++  const writer = yield* socket.writer;
++  const send = (event: object) =>
++    Effect.suspend(() =>
++      bufferedAmount() > SOCKET_BUFFER_LIMIT
++        ? Effect.fail(unavailable())
++        : writer.write(JSON.stringify(event)).pipe(Effect.mapError(unavailable)),
++    );
++  let configured = false;
++  let finishing = false;
++  let item: string | undefined;
++  let tentativeItem: string | undefined;
++  let tentative = "";
++  let completed: { item: string; text: string } | undefined;
++  yield* Effect.gen(function* () {
++    const reader = yield* socket.reader;
++    yield* send({
++      type: "session.update",
++      session: {
++        type: "transcription",
++        audio: {
++          input: {
++            format: { type: "audio/pcm", rate: RATE },
++            transcription: {
++              model: MODEL,
++              ...(language === "auto" ? {} : { languages: [language] }),
++              ...(keywords.length ? { keywords } : {}),
++            },
++            turn_detection: null,
++          },
++        },
++      },
++    });
++    while (true) {
++      for (const message of yield* reader.pull) {
++        const event = yield* Effect.try({
++          try: () => decodeEvent(message),
++          catch: unavailable,
++        });
++        if (
++          event.type === "error" ||
++          event.type === "conversation.item.input_audio_transcription.failed"
++        )
++          return yield* unavailable();
++        if (event.type === "session.updated") {
++          if (!isConfigured(event.session)) return yield* unavailable();
++          configured = true;
++          yield* Deferred.succeed(ready, undefined);
++          continue;
++        }
++        if (!configured) continue;
++
++        if (event.type === "input_audio_buffer.committed") {
++          if (!finishing || item || !event.item_id) return yield* unavailable();
++          item = event.item_id;
++        } else if (event.type === "conversation.item.input_audio_transcription.delta") {
++          if (!wire.partialText || !event.item_id || event.content_index !== 0 || !event.delta)
++            continue;
++          tentativeItem ??= event.item_id;
++          if (tentativeItem !== event.item_id || (item && item !== event.item_id)) continue;
++          if (tentative.length + event.delta.length > MAX_TRANSCRIPT_LENGTH)
++            return yield* unavailable();
++          tentative += event.delta;
++          yield* Queue.offer(partials, { committed: "", tentative });
++        } else if (event.type === "conversation.item.input_audio_transcription.completed") {
++          if (
++            !finishing ||
++            !event.item_id ||
++            event.content_index !== 0 ||
++            event.transcript === undefined ||
++            event.transcript.length > MAX_TRANSCRIPT_LENGTH
++          )
++            return yield* unavailable();
++          completed = { item: event.item_id, text: event.transcript };
++        }
++        if (item && completed) {
++          if (item !== completed.item) return yield* unavailable();
++          yield* Deferred.succeed(final, postprocess(completed.text));
++          return;
++        }
++      }
++    }
++  }).pipe(
++    Effect.scoped,
++    Effect.catch(() =>
++      Deferred.fail(failure, unavailable()).pipe(
++        Effect.andThen(Deferred.fail(ready, unavailable())),
++        Effect.andThen(Deferred.fail(final, unavailable())),
++      ),
++    ),
++    Effect.forkScoped,
++  );
++
++  yield* Deferred.await(ready).pipe(
++    Effect.timeoutOrElse({ duration: "20 seconds", orElse: () => Effect.fail(unavailable()) }),
++  );
++  const encoder = pcm24kEncoder();
++  let samplesSent = 0;
++  let revision = 0;
++  const append = (audio: Buffer) =>
++    send({ type: "input_audio_buffer.append", audio: audio.toString("base64") });
++  return {
++    feed: Effect.fn("CloudSpeech.feedRealtime")(function* (chunk: Uint8Array) {
++      const samples = yield* Effect.try({
++        try: () => decodeSpeechPcm(chunk, wire.audioEncoding),
++        catch: unavailable,
++      });
++      const audio = encoder.encode(samples);
++      yield* append(audio);
++      samplesSent += audio.length / 2;
++      return { revision: ++revision, text: null };
++    }),
++    finish: Effect.gen(function* () {
++      if (samplesSent === 0) return "";
++      const tail = encoder.tail();
++      // OpenAI requires 100 ms of buffered audio to commit.
++      const padding = Math.max(0, MIN_COMMIT_SAMPLES - samplesSent - tail.length / 2);
++      yield* append(padding ? Buffer.concat([tail, Buffer.alloc(padding * 2)]) : tail);
++      finishing = true;
++      yield* send({ type: "input_audio_buffer.commit" });
++      return yield* Deferred.await(final).pipe(
++        Effect.timeoutOrElse({ duration: "60 seconds", orElse: () => Effect.fail(unavailable()) }),
++      );
++    }),
++    listen: <E>(onText: (text: SpeechStreamText) => Effect.Effect<unknown, E>) =>
++      Effect.raceFirst(
++        Deferred.await(failure),
++        Queue.take(partials).pipe(Effect.flatMap(onText), Effect.forever),
++      ),
++  };
++});
++
++export type OpenAIRealtimeStream = Effect.Success<ReturnType<typeof startOpenAIRealtime>>;
+diff --git a/apps/server/src/speech/stream.test.ts b/apps/server/src/speech/stream.test.ts
+index 288d0a2..0a6fe35 100644
+--- a/apps/server/src/speech/stream.test.ts
++++ b/apps/server/src/speech/stream.test.ts
+@@ -4,6 +4,7 @@ import { expect } from "vite-plus/test";
+ import * as Deferred from "effect/Deferred";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
++import * as Queue from "effect/Queue";
+ import * as Schema from "effect/Schema";
+ import * as Socket from "effect/socket/Socket";
+ import * as TestClock from "effect/testing/TestClock";
+@@ -11,11 +12,20 @@ import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "e
+ import { SpeechStreamEvent, DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
+ import type { SpeechService, SpeechStream } from "./SpeechService.ts";
+ import { runSpeechSocket } from "./stream.ts";
++import { startOpenAIRealtime } from "./OpenAIRealtimeTranscription.ts";
++import type { CloudSpeech } from "./CloudSpeech.ts";
+ import type * as NetAddress from "effect/net/NetAddress";
+ 
+ const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
+ 
+-function client(url: string, wire: { audioEncoding?: "pcm16"; partialText?: boolean } = {}) {
++function client(
++  url: string,
++  wire: {
++    audioEncoding?: "pcm16";
++    partialText?: boolean;
++    transcriptionMode?: "openai-realtime";
++  } = {},
++) {
+   const socket = new WebSocket(url);
+   socket.addEventListener("open", () =>
+     socket.send(
+@@ -47,6 +57,7 @@ function client(url: string, wire: { audioEncoding?: "pcm16"; partialText?: bool
+ const withServer = Effect.fn("test.speech.withServer")(function* (
+   startStream: SpeechService["Service"]["startStream"],
+   run: (url: string) => Promise<void>,
++  cloud?: Pick<CloudSpeech["Service"], "startOpenAIRealtime">,
+ ) {
+   const routes = HttpRouter.add(
+     "GET",
+@@ -54,7 +65,7 @@ const withServer = Effect.fn("test.speech.withServer")(function* (
+     Effect.gen(function* () {
+       const request = yield* HttpServerRequest.HttpServerRequest;
+       const socket = yield* request.upgrade;
+-      yield* runSpeechSocket(socket, { startStream }).pipe(Effect.scoped);
++      yield* runSpeechSocket(socket, { startStream }, cloud).pipe(Effect.scoped);
+       return HttpServerResponse.empty();
+     }),
+   );
+@@ -260,3 +271,99 @@ it.effect("releases the stream when the engine never answers a frame", () =>
+     expect(yield* Deferred.isDone(released)).toBe(true);
+   }),
+ );
++
++it.live("streams OpenAI audio and delivers deltas separately from acknowledgments", () =>
++  Effect.gen(function* () {
++    const incoming = yield* Queue.unbounded<string>();
++    const outgoing = yield* Queue.unbounded<string>();
++    const upstream = Socket.make({
++      reader: Effect.succeed({
++        pull: Queue.take(incoming).pipe(Effect.map((event) => [event] as const)),
++        upgrade: Socket.SocketUpgradeError.unsupported,
++      }),
++      writer: Effect.succeed({
++        write: (frame) =>
++          typeof frame === "string"
++            ? Queue.offer(outgoing, frame).pipe(Effect.asVoid)
++            : Effect.void,
++        writeAll: () => Effect.void,
++      }),
++    });
++    const receiveUpstream = async () => JSON.parse(await Effect.runPromise(Queue.take(outgoing)));
++    const sendUpstream = (event: object) =>
++      Effect.runPromise(Queue.offer(incoming, JSON.stringify(event)));
++    const transcriptEvent = (type: "delta" | "completed", text: object) => ({
++      type: `conversation.item.input_audio_transcription.${type}`,
++      item_id: "recording",
++      content_index: 0,
++      ...text,
++    });
++
++    yield* withServer(
++      () => Effect.die("An OpenAI request must not start the local model"),
++      async (url) => {
++        const connection = client(url, {
++          transcriptionMode: "openai-realtime",
++          audioEncoding: "pcm16",
++        });
++        try {
++          const sessionUpdate = await receiveUpstream();
++          expect(sessionUpdate).toEqual({
++            type: "session.update",
++            session: {
++              type: "transcription",
++              audio: {
++                input: {
++                  format: { type: "audio/pcm", rate: 24000 },
++                  transcription: { model: "gpt-live-transcribe" },
++                  turn_detection: null,
++                },
++              },
++            },
++          });
++          await sendUpstream({ type: "session.updated", session: sessionUpdate.session });
++          expect(await connection.next()).toEqual({ type: "ready" });
++
++          connection.socket.send(new Int16Array(799).fill(8192));
++          const appended = await receiveUpstream();
++          expect(appended.type).toBe("input_audio_buffer.append");
++          expect(await connection.next()).toEqual({ type: "update", revision: 1, text: null });
++          const pcm = Buffer.from(appended.audio, "base64");
++          expect(pcm.byteLength).toBe(2396);
++          expect(pcm.readInt16LE(0)).toBe(8192);
++
++          await sendUpstream(transcriptEvent("delta", { delta: "partial " }));
++          expect(await connection.next()).toEqual({
++            type: "transcript",
++            text: { committed: "", tentative: "partial " },
++          });
++          await sendUpstream(transcriptEvent("delta", { delta: "text" }));
++          expect(await connection.next()).toEqual({
++            type: "transcript",
++            text: { committed: "", tentative: "partial text" },
++          });
++
++          connection.socket.send(new Int16Array(801).fill(-8192));
++          const secondAppend = await receiveUpstream();
++          expect(secondAppend.type).toBe("input_audio_buffer.append");
++          const secondPcm = Buffer.from(secondAppend.audio, "base64");
++          expect(secondPcm.byteLength).toBe(2402);
++          expect(secondPcm.readInt16LE(0)).toBe(-2731);
++          expect(await connection.next()).toEqual({ type: "update", revision: 2, text: null });
++
++          connection.socket.send(JSON.stringify({ type: "finish" }));
++          const tail = await receiveUpstream();
++          expect(tail.type).toBe("input_audio_buffer.append");
++          expect(Buffer.from(tail.audio, "base64").readInt16LE(0)).toBe(-8192);
++          expect(await receiveUpstream()).toEqual({ type: "input_audio_buffer.commit" });
++          await sendUpstream(transcriptEvent("completed", { transcript: "Corrected text." }));
++          await sendUpstream({ type: "input_audio_buffer.committed", item_id: "recording" });
++          expect(await connection.next()).toEqual({ type: "finished", text: "Corrected text." });
++        } finally {
++          connection.socket.close();
++        }
++      },
++      { startOpenAIRealtime: (options, wire) => startOpenAIRealtime(upstream, options, wire) },
++    );
++  }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
++);
+diff --git a/apps/server/src/speech/stream.ts b/apps/server/src/speech/stream.ts
+index 3682670..52849bd 100644
+--- a/apps/server/src/speech/stream.ts
++++ b/apps/server/src/speech/stream.ts
+@@ -4,6 +4,7 @@ import {
+   SPEECH_STREAM_MAX_CHUNK_BYTES,
+   SpeechStreamCommand,
+   SPEECH_MAX_OPTIONS_BYTES,
++  type CloudSpeechError,
+   type SpeechStreamEvent,
+ } from "@t3tools/contracts";
+ import * as Effect from "effect/Effect";
+@@ -15,6 +16,8 @@ import * as Scope from "effect/Scope";
+ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+ import * as Socket from "effect/socket/Socket";
+ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
++import * as CloudSpeech from "./CloudSpeech.ts";
++import type { OpenAIRealtimeStream } from "./OpenAIRealtimeTranscription.ts";
+ import * as SpeechService from "./SpeechService.ts";
+ 
+ // A recording client streams audio continuously; behind a proxy a vanished
+@@ -30,11 +33,12 @@ const decodeCommand = Schema.decodeUnknownEffect(Schema.fromJsonString(SpeechStr
+ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
+   socket: Socket.Socket,
+   speech: Pick<SpeechService.SpeechService["Service"], "startStream">,
++  cloud?: Pick<CloudSpeech.CloudSpeech["Service"], "startOpenAIRealtime">,
+ ) {
+   const scope = yield* Scope.Scope;
+   const writer = yield* socket.writer;
+   const send = (event: SpeechStreamEvent) => writer.write(JSON.stringify(event));
+-  let stream: SpeechService.SpeechStream | undefined;
++  let stream: SpeechService.SpeechStream | OpenAIRealtimeStream | undefined;
+   let ended = false;
+   const fail = Effect.fn("speech.failSocket")(function* (message: string) {
+     if (ended) return;
+@@ -51,17 +55,36 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
+         const command = yield* decodeCommand(data);
+         if (command.type === "start") {
+           if (stream) return yield* fail("Speech stream already started.");
+-          stream = yield* speech
+-            .startStream(command.options, {
+-              audioEncoding: command.audioEncoding,
+-              partialText: command.partialText,
+-            })
+-            .pipe(Scope.provide(scope));
++          const wire = {
++            audioEncoding: command.audioEncoding,
++            partialText: command.partialText,
++          };
++          const start:
++            | Effect.Effect<
++                SpeechService.SpeechStream | OpenAIRealtimeStream,
++                SpeechService.SpeechError | CloudSpeechError,
++                Scope.Scope
++              >
++            | undefined =
++            command.transcriptionMode === "openai-realtime"
++              ? cloud?.startOpenAIRealtime(command.options, wire)
++              : speech.startStream(command.options, wire);
++          if (!start) return yield* fail("OpenAI realtime transcription is unavailable.");
++          const started = yield* start.pipe(Scope.provide(scope));
++          stream = started;
+           yield* send({ type: "ready" });
++          if ("listen" in started)
++            yield* started
++              .listen((text) => (ended ? Effect.void : send({ type: "transcript", text })))
++              .pipe(
++                Effect.catch(() => fail("Live transcription failed. Please try recording again.")),
++                Effect.forkIn(scope),
++              );
+           return;
+         }
+         if (!stream) return yield* fail("Start speech transcription before finishing.");
+         const text = yield* stream.finish;
++        if (ended) return;
+         ended = true;
+         yield* send({ type: "finished", text });
+         yield* writer.write(new Socket.CloseEvent(1000));
+@@ -70,7 +93,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
+           return yield* fail("Speech audio chunk is too large.");
+         if (!stream) return yield* fail("Start speech transcription before sending audio.");
+         const update = yield* stream.feed(data);
+-        yield* send({ type: "update", ...update });
++        if (!ended) yield* send({ type: "update", ...update });
+       }
+     }).pipe(
+       Effect.catch((cause) =>
+@@ -121,6 +144,7 @@ export const speechStreamRouteLayer = Layer.unwrap(
+   Effect.gen(function* () {
+     const auth = yield* EnvironmentAuth.EnvironmentAuth;
+     const speech = yield* SpeechService.SpeechService;
++    const cloud = yield* CloudSpeech.CloudSpeech;
+     return HttpRouter.add(
+       "GET",
+       SPEECH_STREAM_PATH,
+@@ -133,7 +157,7 @@ export const speechStreamRouteLayer = Layer.unwrap(
+         if (!session.success.scopes.includes(AuthOrchestrationOperateScope))
+           return HttpServerResponse.empty({ status: 403 });
+         const socket = yield* request.upgrade;
+-        yield* runSpeechSocket(socket, speech).pipe(Effect.scoped);
++        yield* runSpeechSocket(socket, speech, cloud).pipe(Effect.scoped);
+         return HttpServerResponse.empty();
+       }),
+     );
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 40a4e25..8141d39 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -183,6 +183,7 @@ import {
+ import {
+   ComposerDictationLevel,
+   ComposerDictationLevelPill,
++  ComposerDictationPreview,
+   ComposerSpeechControls,
+   ComposerSpeechNotice,
+ } from "./ComposerSpeechButton";
+@@ -2252,6 +2253,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     label: activeThread?.title ?? null,
+     presented: !hiddenThread,
+     readsActivity: false,
++    partialText: true,
+     inlineSetup: true,
+     persistentDraft: questionAttachmentTarget
+       ? questionVoicePersistentDraft
+@@ -4751,9 +4753,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                     // Reaches past the editor's inset to the footer's, so the row lines up with attach and send.
+                     className="pointer-events-none absolute inset-y-0 -inset-x-1 z-10 flex items-center sm:-inset-x-2"
+                   >
+-                    <ComposerDictationLevel
++                    <ComposerDictationPreview
+                       ownerKey={dictationOwnerKey}
+-                      live={speechInput.state.phase === "recording"}
++                      fallback={
++                        <ComposerDictationLevel
++                          ownerKey={dictationOwnerKey}
++                          live={speechInput.state.phase === "recording"}
++                        />
++                      }
+                     />
+                   </div>
+                 ) : null}
+@@ -4857,6 +4864,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                     />
+                   </ComposerContextActionsContext>
+                 </div>
++                {dictationLevelFloats ? (
++                  <ComposerDictationPreview ownerKey={dictationOwnerKey} />
++                ) : null}
+                 {showMobilePendingAnswerActions ? (
+                   <div
+                     data-chat-composer-mobile-pending-actions="true"
+diff --git a/apps/web/src/components/chat/ComposerSpeechButton.tsx b/apps/web/src/components/chat/ComposerSpeechButton.tsx
+index 1fd1bb3..5425f96 100644
+--- a/apps/web/src/components/chat/ComposerSpeechButton.tsx
++++ b/apps/web/src/components/chat/ComposerSpeechButton.tsx
+@@ -2,7 +2,14 @@ import type { VoiceInputState } from "@t3tools/client-runtime/voice-input";
+ import { speechModelDownloadPercent } from "@t3tools/shared/speech";
+ import { msg, useGT, useMessages } from "gt-react";
+ import { MicIcon, XIcon } from "lucide-react";
+-import { useEffect, useEffectEvent, type PointerEvent } from "react";
++import {
++  useEffect,
++  useEffectEvent,
++  useLayoutEffect,
++  useRef,
++  type PointerEvent,
++  type ReactNode,
++} from "react";
+ 
+ import { VoiceInputErrorPill } from "./VoiceInputErrorPill";
+ import { VoiceLevelLine } from "./VoiceLevelLine";
+@@ -14,6 +21,7 @@ import {
+   SILENT_LEVEL_HISTORY,
+   useRetainedVoiceInputSession,
+   useVoiceInputSessionActivity,
++  useVoiceInputSessionPreview,
+ } from "~/speech/voiceInputSession";
+ import { Button } from "../ui/button";
+ import { Spinner } from "../ui/spinner";
+@@ -268,6 +276,28 @@ export function ComposerDictationLevel(props: {
+   );
+ }
+ 
++export function ComposerDictationPreview(props: { ownerKey: string; fallback?: ReactNode }) {
++  const session = useRetainedVoiceInputSession(useVoiceTranscriptionDestination());
++  const preview = useVoiceInputSessionPreview(session, props.ownerKey);
++  const transcript = useRef<HTMLDivElement>(null);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows incoming speech within the preview
++  useLayoutEffect(() => {
++    const element = transcript.current;
++    if (preview && element) element.scrollTop = element.scrollHeight;
++  }, [preview]);
++  if (!preview?.committed && !preview?.tentative) return props.fallback ?? null;
++  return (
++    <div
++      ref={transcript}
++      dir="auto"
++      className="max-h-16 min-w-0 max-w-full overflow-y-auto break-words px-2 py-1 text-sm text-muted-foreground"
++    >
++      {preview.committed}
++      {preview.tentative}
++    </div>
++  );
++}
++
+ /**
+  * The level meter for a draft that already had text when dictation began. It floats above the
+  * composer, so the text stays readable while its transcript is on the way.
+diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
+index 4c78617..634e9db 100644
+--- a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
++++ b/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
+@@ -5,7 +5,9 @@ import {
+   type PreparedConnection,
+ } from "@t3tools/client-runtime/connection";
+ import type * as Effect from "effect/Effect";
++import * as Schema from "effect/Schema";
+ import {
++  ClientSettingsSchema,
+   EnvironmentId,
+   type EnvironmentSpeechModel,
+   type EnvironmentSpeechStatus,
+@@ -76,6 +78,8 @@ vi.mock("../../connection/runtime", async () => {
+   };
+ });
+ 
++const decodeClientSettings = Schema.decodeSync(ClientSettingsSchema);
++
+ function deferred<T>() {
+   let resolve!: (value: T) => void;
+   const promise = new Promise<T>((done) => {
+@@ -146,6 +150,15 @@ it.each([{ cpu: null, accelerated: 2.1 }])(
+         secondsPer30s,
+       },
+     };
++    const { benchmark: _benchmark, ...modelMetadata } = model;
++    const batchModel: EnvironmentSpeechModel = {
++      ...modelMetadata,
++      id: "batch",
++      name: "Batch model",
++      supportsStreaming: false,
++      state: "installed",
++    };
++    let selectedBatch = false;
+     const cpuBenchmark = `Speed: ${secondsPer30s.cpu === undefined ? "update server for this benchmark" : secondsPer30s.cpu === null ? "not benchmarked" : `${secondsPer30s.cpu} s / 30 s`}`;
+     const gpuBenchmark = `Speed: ${secondsPer30s.accelerated === null ? "not benchmarked" : `${secondsPer30s.accelerated} s / 30 s`}`;
+     const fetch = globalThis.fetch;
+@@ -156,12 +169,30 @@ it.each([{ cpu: null, accelerated: 2.1 }])(
+           remoteRequested.resolve();
+           return remoteStatus.promise;
+         }
+-        return Promise.resolve(Response.json(status));
++        return Promise.resolve(
++          Response.json(
++            selectedBatch
++              ? {
++                  ...status,
++                  modelId: batchModel.id,
++                  model: batchModel.name,
++                  supportsStreaming: false,
++                }
++              : status,
++          ),
++        );
++      }
++      if (url.pathname === "/api/voice/models/select") {
++        selectedBatch = true;
++        return Promise.resolve(Response.json({ models: [{ ...batchModel, active: true }] }));
+       }
+       if (url.pathname === "/api/voice/models")
+-        return Promise.resolve(Response.json({ models: [model] }));
++        return Promise.resolve(
++          Response.json({ models: [model, { ...batchModel, active: selectedBatch }] }),
++        );
+       return fetch(input, init);
+     });
++    using _scope = vi.mocked(useEnvironmentScope).mockReturnValue(true);
+     await vi.mocked(useVoiceTranscriptionDestination).withImplementation(
+       () => ({
+         environmentId: prepared.environmentId,
+@@ -173,7 +204,7 @@ it.each([{ cpu: null, accelerated: 2.1 }])(
+         const previous = getClientSettings();
+         using cleanup = new DisposableStack();
+         cleanup.defer(() => __setClientSettingsForTests(previous));
+-        __setClientSettingsForTests({ ...previous, speechStreaming: true });
++        __setClientSettingsForTests(decodeClientSettings({ speechStreaming: true }));
+         const panel = () => (
+           <SettingsScopeProvider search={{}} onChange={() => {}}>
+             <VoiceSettingsPanel />
+@@ -183,15 +214,17 @@ it.each([{ cpu: null, accelerated: 2.1 }])(
+         // Advanced stays open across destination switches.
+         await userEvent.click(screen.getByRole("button", { name: "Advanced", exact: true }));
+         await expect.element(screen.getByText(cpuBenchmark)).toBeVisible();
+-        const streaming = screen.getByRole("switch", { name: "Streaming transcription" });
+-        await expect.element(streaming).toBeEnabled();
+-        await expect.element(streaming).toBeChecked();
+-        streaming.element().focus();
+-        await userEvent.keyboard(" ");
+-        await vi.waitFor(() => expect(readBrowserClientSettings()?.speechStreaming).toBe(false));
++        const mode = screen.getByRole("combobox", { name: "Mode" });
++        await expect.element(mode).toHaveTextContent("After recording");
++        await userEvent.click(mode);
++        await userEvent.click(screen.getByRole("option", { name: "Live" }));
++        await vi.waitFor(() =>
++          expect(readBrowserClientSettings()?.speechTranscriptionMode).toBe("live"),
++        );
+         prepared = remote;
+         await screen.rerender(panel());
+         await remoteRequested.promise;
++        expect(getClientSettings().speechTranscriptionMode).toBe("live");
+         await expect.element(screen.getByText(cpuBenchmark)).not.toBeInTheDocument();
+         remoteStatus.resolve(
+           Response.json({
+@@ -202,20 +235,28 @@ it.each([{ cpu: null, accelerated: 2.1 }])(
+           }),
+         );
+         await expect.element(screen.getByText(gpuBenchmark)).toBeVisible();
+-        await expect.element(streaming).toBeDisabled();
+-        await expect.element(streaming).not.toBeChecked();
++        await expect.element(mode).toHaveTextContent("After recording");
++        await userEvent.click(mode);
+         await expect
+-          .element(screen.getByText("This model doesn’t support native streaming."))
+-          .toBeVisible();
++          .element(screen.getByRole("option", { name: "Live" }))
++          .toHaveAttribute("aria-disabled", "true");
++        await userEvent.keyboard("{Escape}");
++        await vi.waitFor(() =>
++          expect(readBrowserClientSettings()?.speechTranscriptionMode).toBe("after-recording"),
++        );
+         prepared = local;
+         await screen.rerender(panel());
+         await expect.element(screen.getByText(cpuBenchmark)).toBeVisible();
+         await expect.element(screen.getByText(gpuBenchmark)).not.toBeInTheDocument();
+-        await expect.element(streaming).toBeEnabled();
+-        await expect.element(streaming).not.toBeChecked();
+-        streaming.element().focus();
+-        await userEvent.keyboard(" ");
+-        await vi.waitFor(() => expect(readBrowserClientSettings()?.speechStreaming).toBe(true));
++        await expect.element(mode).toHaveTextContent("After recording");
++        await userEvent.click(mode);
++        await userEvent.click(screen.getByRole("option", { name: "Live" }));
++        await expect.element(mode).toHaveTextContent("Live");
++        await userEvent.click(screen.getByRole("button", { name: "Use model", exact: true }));
++        await expect.element(mode).toHaveTextContent("After recording");
++        await vi.waitFor(() =>
++          expect(readBrowserClientSettings()?.speechTranscriptionMode).toBe("after-recording"),
++        );
+       },
+     );
+   },
+diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
+index f2e59f4..041a2df 100644
+--- a/apps/web/src/components/settings/VoiceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
+@@ -850,29 +850,11 @@ function SpeechEngineRows({
+   const messages = useMessages();
+   const setting = useSearchableSetting();
+   const gt = useGT();
+-  const settings = useClientSettings();
+   const { run, controlsDisabled, status } = catalog;
+   if (!status?.supported) return null;
+   const supported = status;
+   return (
+     <>
+-      <SettingsRow
+-        {...setting("speech-streaming")}
+-        title={gt`Streaming transcription`}
+-        description={
+-          supported.supportsStreaming
+-            ? gt`Transcribe while recording. Either way, the draft updates after you stop. Turn off to transcribe after stopping, which may help when transcription falls behind.`
+-            : gt`This model doesn’t support native streaming.`
+-        }
+-        control={
+-          <Switch
+-            aria-label={gt`Streaming transcription`}
+-            disabled={!supported.supportsStreaming}
+-            checked={settings.speechStreaming}
+-            onCheckedChange={(checked) => void updateClientSettings({ speechStreaming: checked })}
+-          />
+-        }
+-      />
+       <SettingsRow
+         {...setting("speech-hardware")}
+         title={gt`Hardware`}
+@@ -1489,6 +1471,30 @@ export function VoiceSettingsPanel() {
+     (environment) => environment.environmentId === destination.localDefaultEnvironmentId,
+   );
+   const model = prepared && modelStatus?.supported ? modelStatus : null;
++  const hasTranscriptionDestination = Boolean(
++    prepared || destination.cloudProvider || destination.device || destination.environmentId,
++  );
++  const liveAvailable = destination.cloudProvider
++    ? destination.openAiRealtimeTranscription === true && !settings.speechTranslateToEnglish
++    : model?.supportsStreaming === true &&
++      model.state !== "missing-model" &&
++      !(model.supportsTranslation && settings.speechTranslateToEnglish);
++  const liveUnsupported =
++    !liveAvailable &&
++    (destination.device === true ||
++      chosenUnsupported ||
++      (destination.cloudProvider
++        ? destination.cloudProvider !== "openai" || chosenEnvironment?.serverConfig != null
++        : prepared !== null && modelStatus !== null));
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- saves the fallback once the selected destination has reported its capabilities
++  useEffect(() => {
++    if (liveUnsupported && settings.speechTranscriptionMode === "live")
++      void updateClientSettings({ speechTranscriptionMode: "after-recording" });
++  }, [liveUnsupported, settings.speechTranscriptionMode]);
++  const mode = liveAvailable ? settings.speechTranscriptionMode : "after-recording";
++  const modeLabel = gt({ context: "voice transcription setting" })`Mode`;
++  const liveLabel = gt({ context: "transcription while recording" })`Live`;
++  const afterRecordingLabel = gt`After recording`;
+   const advancedTargetIds = [
+     "voice-input",
+     "voice-microphone",
+@@ -1496,7 +1502,6 @@ export function VoiceSettingsPanel() {
+     "dictation-shortcut-mode",
+     "speech-silence-filtering",
+     "remove-filler-words",
+-    "speech-streaming",
+     "speech-hardware",
+     "speech-models",
+     "transcription-test",
+@@ -1515,7 +1520,9 @@ export function VoiceSettingsPanel() {
+             : "voice-transcription-destination",
+         "speech-models": prepared ? undefined : "voice-transcription-destination",
+         "speech-hardware": prepared && model ? undefined : "voice-transcription-destination",
+-        "speech-streaming": prepared && model ? undefined : "voice-transcription-destination",
++        "speech-streaming": hasTranscriptionDestination
++          ? undefined
++          : "voice-transcription-destination",
+         "transcription-test": !prepared
+           ? "voice-transcription-destination"
+           : !model || model.state === "missing-model"
+@@ -1553,8 +1560,11 @@ export function VoiceSettingsPanel() {
+                   }
+                   setPendingCloud(null);
+                   const chosen = environmentChoices.find((choice) => choice.value === value);
+-                  if (value === OFF) chooseAudioDestination(null);
+-                  else if (value === DEVICE) chooseAudioDestination({ kind: "device" });
++                  if (value === OFF) {
++                    chooseAudioDestination(null);
++                    if (settings.speechTranscriptionMode === "live")
++                      void updateClientSettings({ speechTranscriptionMode: "after-recording" });
++                  } else if (value === DEVICE) chooseAudioDestination({ kind: "device" });
+                   else if (chosen)
+                     chooseAudioDestination({
+                       kind: "environment",
+@@ -1725,6 +1735,31 @@ export function VoiceSettingsPanel() {
+             catalog={catalog}
+           />
+         ) : null}
++        {hasTranscriptionDestination && (
++          <SettingsRow
++            {...setting("speech-streaming")}
++            title={modeLabel}
++            control={
++              <Select
++                value={mode}
++                onValueChange={(value) => {
++                  if (value === "after-recording" || (value === "live" && liveAvailable))
++                    void updateClientSettings({ speechTranscriptionMode: value });
++                }}
++              >
++                <SelectTrigger size="sm" aria-label={modeLabel}>
++                  <SelectValue>{mode === "live" ? liveLabel : afterRecordingLabel}</SelectValue>
++                </SelectTrigger>
++                <SelectPopup align="end" alignItemWithTrigger={false}>
++                  <SelectItem value="after-recording">{afterRecordingLabel}</SelectItem>
++                  <SelectItem value="live" disabled={!liveAvailable}>
++                    {liveLabel}
++                  </SelectItem>
++                </SelectPopup>
++              </Select>
++            }
++          />
++        )}
+         {!destination.cloudProvider && !destination.device && catalog.loading ? (
+           <SettingsRow
+             title={gt`Language`}
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index f0605f1..a729826 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -775,11 +775,9 @@ const SETTINGS_SEARCH_ITEMS = [
+   },
+   {
+     id: "speech-streaming",
+-    title: msg("Streaming transcription"),
++    title: msg("Transcription mode"),
+     to: "/settings/voice",
+-    searchTerms: [
+-      msg("speech voice stt advanced native live preview batch after stopping slow lag"),
+-    ],
++    searchTerms: [msg("speech voice stt native live preview batch after recording")],
+   },
+   {
+     id: "microphone-test",
+diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
+index d569550..f92e34a 100644
+--- a/apps/web/src/i18n/translations/de.json
++++ b/apps/web/src/i18n/translations/de.json
+@@ -20880,9 +20880,6 @@
+   "7a04546cd84a02fd": "Das Modell wird bei der nächsten Transkription erneut geladen.",
+   "dc6f407ba5e69d41": "Modell im Speicher",
+   "eeb001ea5e6cefc8": "Das Modell konnte nicht entladen werden",
+-  "ab732b0fa2fbcd09": "Streaming-Transkription",
+-  "79223fd2dc2e037f": "Während der Aufnahme transkribieren. Der Entwurf wird in beiden Fällen erst nach dem Stoppen aktualisiert. Ausschalten, um nach dem Stoppen zu transkribieren; das kann helfen, wenn die Transkription hinterherhinkt.",
+-  "8fa4062d32019264": "Dieses Modell unterstützt kein natives Streaming.",
+   "4bf3d831ca39ec14": "Hardware",
+   "35ed9ff75aeec07f": "„Automatisch“ verwendet die GPU der Umgebung, sofern vorhanden.",
+   "8ba0ddb6979fa0a7": "Transkriptions-Hardware konnte nicht geändert werden",
+@@ -21232,7 +21229,6 @@
+   "38657e412d1087e0": "sprache spracheingabe stt herunterladen whisper parakeet canary moonshine genauigkeit geschwindigkeit benchmark sprachen",
+   "9bd6e73a2b1ac6a1": "Transkriptions-Hardware und Entladen des Modells",
+   "e2b3e1ffabd297cf": "sprache spracheingabe stt erweitert gpu cpu beschleunigung speicher entladen inaktiv",
+-  "0a12250d0feedcf4": "sprache spracheingabe stt erweitert nativ live vorschau batch nach dem stoppen langsam verzögerung",
+   "52acf53fb73c5091": "mikrofon testen audio wiedergabe loopback aufnahme eingangspegel",
+   "5d7351a5d05c8872": "Modell testen",
+   "4ee4305040332225": "spracheingabe testen sprache modell transkription erkennung",
+@@ -23491,5 +23487,10 @@
+   "020d18c320e5dd3f": "Nach unten",
+   "f706aecb14cff5d5": ["Eingabe: ", ["tokens"], ", ", ["cached"], " im Cache"],
+   "4dfea773d58f15a8": ["Eingabe: ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["Ausgabe: ", ["tokens"]]
++  "a9de1f058a7e1f55": ["Ausgabe: ", ["tokens"]],
++  "444a529b12ece6f1": "Modus",
++  "854ab88d0e4ced3b": "Live",
++  "c887e3105afb7473": "Nach der Aufnahme",
++  "c6888e7a24150e2c": "Transkriptionsmodus",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
+index 868b828..2f1c638 100644
+--- a/apps/web/src/i18n/translations/en.json
++++ b/apps/web/src/i18n/translations/en.json
+@@ -20557,9 +20557,6 @@
+   "7a04546cd84a02fd": "The model reloads the next time you transcribe.",
+   "dc6f407ba5e69d41": "Model memory",
+   "eeb001ea5e6cefc8": "Could not unload the model",
+-  "ab732b0fa2fbcd09": "Streaming transcription",
+-  "79223fd2dc2e037f": "Transcribe while recording. Either way, the draft updates after you stop. Turn off to transcribe after stopping, which may help when transcription falls behind.",
+-  "8fa4062d32019264": "This model doesn’t support native streaming.",
+   "4bf3d831ca39ec14": "Hardware",
+   "35ed9ff75aeec07f": "Auto uses the environment’s GPU when it has one.",
+   "8ba0ddb6979fa0a7": "Could not change transcription hardware",
+@@ -20899,7 +20896,6 @@
+   "38657e412d1087e0": "speech voice stt download whisper parakeet canary moonshine accuracy speed benchmark languages",
+   "9bd6e73a2b1ac6a1": "Transcription hardware and model unloading",
+   "e2b3e1ffabd297cf": "speech voice stt advanced gpu cpu acceleration memory unload idle",
+-  "0a12250d0feedcf4": "speech voice stt advanced native live preview batch after stopping slow lag",
+   "52acf53fb73c5091": "test mic audio playback loopback record input level",
+   "5d7351a5d05c8872": "Test model",
+   "4ee4305040332225": "test voice speech model transcription recognition",
+@@ -23121,5 +23117,10 @@
+   "020d18c320e5dd3f": "Move down",
+   "f706aecb14cff5d5": ["Input: ", ["tokens"], ", ", ["cached"], " cached"],
+   "4dfea773d58f15a8": ["Input: ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["Output: ", ["tokens"]]
++  "a9de1f058a7e1f55": ["Output: ", ["tokens"]],
++  "444a529b12ece6f1": "Mode",
++  "854ab88d0e4ced3b": "Live",
++  "c887e3105afb7473": "After recording",
++  "c6888e7a24150e2c": "Transcription mode",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
+index 91a6da8..d4800b2 100644
+--- a/apps/web/src/i18n/translations/es.json
++++ b/apps/web/src/i18n/translations/es.json
+@@ -20796,9 +20796,6 @@
+   "7a04546cd84a02fd": "El modelo se volverá a cargar en la próxima transcripción.",
+   "dc6f407ba5e69d41": "Modelo en memoria",
+   "eeb001ea5e6cefc8": "No se pudo liberar el modelo",
+-  "ab732b0fa2fbcd09": "Transcripción en streaming",
+-  "79223fd2dc2e037f": "Transcribe mientras grabas. En ambos casos, el borrador se actualiza cuando dejas de grabar. Desactívalo para transcribir al parar, lo que puede ayudar cuando la transcripción se retrasa.",
+-  "8fa4062d32019264": "Este modelo no admite streaming nativo.",
+   "4bf3d831ca39ec14": "Hardware",
+   "35ed9ff75aeec07f": "Automático usa la GPU del entorno cuando tiene una.",
+   "8ba0ddb6979fa0a7": "No se pudo cambiar el hardware de transcripción",
+@@ -21144,7 +21141,6 @@
+   "38657e412d1087e0": "voz habla stt descargar whisper parakeet canary moonshine precisión velocidad benchmark idiomas",
+   "9bd6e73a2b1ac6a1": "Hardware de transcripción y descarga del modelo",
+   "e2b3e1ffabd297cf": "voz habla stt avanzado gpu cpu aceleración memoria descargar inactivo",
+-  "0a12250d0feedcf4": "voz habla stt avanzado nativo vista previa en directo lote después de detener lento retraso",
+   "52acf53fb73c5091": "probar micrófono audio reproducción loopback grabar nivel de entrada",
+   "5d7351a5d05c8872": "Probar modelo",
+   "4ee4305040332225": "probar voz habla modelo transcripción reconocimiento",
+@@ -23421,5 +23417,10 @@
+   "020d18c320e5dd3f": "Bajar",
+   "f706aecb14cff5d5": ["Entrada: ", ["tokens"], ", ", ["cached"], " en caché"],
+   "4dfea773d58f15a8": ["Entrada: ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["Salida: ", ["tokens"]]
++  "a9de1f058a7e1f55": ["Salida: ", ["tokens"]],
++  "444a529b12ece6f1": "Modo",
++  "854ab88d0e4ced3b": "En directo",
++  "c887e3105afb7473": "Después de grabar",
++  "c6888e7a24150e2c": "Modo de transcripción",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
+index 491244b..261b727 100644
+--- a/apps/web/src/i18n/translations/fr.json
++++ b/apps/web/src/i18n/translations/fr.json
+@@ -20919,9 +20919,6 @@
+   "7a04546cd84a02fd": "Le modèle se rechargera lors de la prochaine transcription.",
+   "dc6f407ba5e69d41": "Modèle en mémoire",
+   "eeb001ea5e6cefc8": "Impossible de décharger le modèle",
+-  "ab732b0fa2fbcd09": "Transcription en continu",
+-  "79223fd2dc2e037f": "Transcrit pendant l’enregistrement. Dans les deux cas, le brouillon est mis à jour après l’arrêt. Désactivez pour transcrire après l’arrêt, ce qui peut aider quand la transcription prend du retard.",
+-  "8fa4062d32019264": "Ce modèle ne prend pas en charge le streaming natif.",
+   "4bf3d831ca39ec14": "Matériel",
+   "35ed9ff75aeec07f": "Auto utilise le GPU de l’environnement s’il en a un.",
+   "8ba0ddb6979fa0a7": "Impossible de changer le matériel de transcription",
+@@ -21274,7 +21271,6 @@
+   "38657e412d1087e0": "parole voix stt télécharger whisper parakeet canary moonshine précision vitesse benchmark langues",
+   "9bd6e73a2b1ac6a1": "Matériel de transcription et déchargement du modèle",
+   "e2b3e1ffabd297cf": "parole voix stt avancé gpu cpu accélération mémoire décharger inactif",
+-  "0a12250d0feedcf4": "parole voix stt avancé natif aperçu en direct lot après arrêt lent latence",
+   "52acf53fb73c5091": "tester micro audio lecture boucle enregistrer niveau d’entrée",
+   "5d7351a5d05c8872": "Tester le modèle",
+   "4ee4305040332225": "tester voix parole modèle transcription reconnaissance",
+@@ -23528,5 +23524,10 @@
+   "020d18c320e5dd3f": "Descendre",
+   "f706aecb14cff5d5": ["Entrée : ", ["tokens"], ", ", ["cached"], " en cache"],
+   "4dfea773d58f15a8": ["Entrée : ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["Sortie : ", ["tokens"]]
++  "a9de1f058a7e1f55": ["Sortie : ", ["tokens"]],
++  "444a529b12ece6f1": "Mode",
++  "854ab88d0e4ced3b": "En direct",
++  "c887e3105afb7473": "Après l’enregistrement",
++  "c6888e7a24150e2c": "Mode de transcription",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
+index 912d1f6..bb1259f 100644
+--- a/apps/web/src/i18n/translations/ja.json
++++ b/apps/web/src/i18n/translations/ja.json
+@@ -19906,9 +19906,6 @@
+   "7a04546cd84a02fd": "次回の文字起こし時にモデルが再読み込みされます。",
+   "dc6f407ba5e69d41": "モデルのメモリ使用",
+   "eeb001ea5e6cefc8": "モデルをアンロードできませんでした",
+-  "ab732b0fa2fbcd09": "ストリーミング文字起こし",
+-  "79223fd2dc2e037f": "録音しながら文字起こしします。どちらの設定でも、下書きに反映されるのは停止した後です。オフにすると停止後に文字起こしするため、文字起こしが遅れる場合に役立つことがあります。",
+-  "8fa4062d32019264": "このモデルはネイティブのストリーミングに対応していません。",
+   "4bf3d831ca39ec14": "ハードウェア",
+   "35ed9ff75aeec07f": "「自動」では、環境に GPU があればそれを使用します。",
+   "8ba0ddb6979fa0a7": "文字起こしのハードウェアを変更できませんでした",
+@@ -20261,7 +20258,6 @@
+   "38657e412d1087e0": "音声 STT ダウンロード Whisper Parakeet Canary Moonshine 精度 速度 ベンチマーク 言語 model",
+   "9bd6e73a2b1ac6a1": "文字起こしのハードウェアとモデルのアンロード",
+   "e2b3e1ffabd297cf": "音声 STT 詳細 GPU CPU アクセラレーション メモリ アンロード アイドル gpu",
+-  "0a12250d0feedcf4": "音声 STT 詳細 ネイティブ ライブプレビュー バッチ 停止後 遅い ラグ live preview",
+   "52acf53fb73c5091": "テスト マイク オーディオ 再生 ループバック 録音 入力レベル test mic",
+   "5d7351a5d05c8872": "モデルをテスト",
+   "4ee4305040332225": "テスト 音声 モデル 文字起こし 認識 test voice",
+@@ -22382,5 +22378,10 @@
+   "020d18c320e5dd3f": "下へ移動",
+   "f706aecb14cff5d5": ["入力: ", ["tokens"], ", ", ["cached"], " キャッシュ済み"],
+   "4dfea773d58f15a8": ["入力: ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["出力: ", ["tokens"]]
++  "a9de1f058a7e1f55": ["出力: ", ["tokens"]],
++  "444a529b12ece6f1": "モード",
++  "854ab88d0e4ced3b": "リアルタイム",
++  "c887e3105afb7473": "録音後",
++  "c6888e7a24150e2c": "文字起こしモード",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
+index 67590f7..582af97 100644
+--- a/apps/web/src/i18n/translations/ko.json
++++ b/apps/web/src/i18n/translations/ko.json
+@@ -19770,9 +19770,6 @@
+   "7a04546cd84a02fd": "다음에 음성을 텍스트로 변환할 때 모델을 다시 로드합니다.",
+   "dc6f407ba5e69d41": "모델 메모리",
+   "eeb001ea5e6cefc8": "모델을 메모리에서 해제할 수 없습니다",
+-  "ab732b0fa2fbcd09": "스트리밍 받아쓰기",
+-  "79223fd2dc2e037f": "녹음하는 동안 받아씁니다. 설정과 관계없이 초안은 녹음을 멈춘 후에 업데이트됩니다. 끄면 중지한 뒤 받아쓰며, 받아쓰기가 뒤처질 때 도움이 될 수 있습니다.",
+-  "8fa4062d32019264": "이 모델은 네이티브 스트리밍을 지원하지 않습니다.",
+   "4bf3d831ca39ec14": "하드웨어",
+   "35ed9ff75aeec07f": "자동은 환경에 GPU가 있으면 GPU를 사용합니다.",
+   "8ba0ddb6979fa0a7": "받아쓰기 하드웨어를 변경할 수 없습니다",
+@@ -20119,7 +20116,6 @@
+   "38657e412d1087e0": "음성 stt 다운로드 whisper parakeet canary moonshine 정확도 속도 벤치마크 언어",
+   "9bd6e73a2b1ac6a1": "받아쓰기 하드웨어 및 모델 언로드",
+   "e2b3e1ffabd297cf": "음성 stt 고급 gpu cpu 가속 메모리 언로드 유휴",
+-  "0a12250d0feedcf4": "음성 stt 고급 네이티브 실시간 미리 보기 일괄 중지 후 느림 지연",
+   "52acf53fb73c5091": "마이크 테스트 오디오 재생 루프백 녹음 입력 레벨",
+   "5d7351a5d05c8872": "모델 테스트",
+   "4ee4305040332225": "음성 모델 테스트 받아쓰기 인식",
+@@ -22215,5 +22211,10 @@
+   "020d18c320e5dd3f": "아래로 이동",
+   "f706aecb14cff5d5": ["입력: ", ["tokens"], ", ", ["cached"], " 캐시됨"],
+   "4dfea773d58f15a8": ["입력: ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["출력: ", ["tokens"]]
++  "a9de1f058a7e1f55": ["출력: ", ["tokens"]],
++  "444a529b12ece6f1": "모드",
++  "854ab88d0e4ced3b": "실시간",
++  "c887e3105afb7473": "녹음 후",
++  "c6888e7a24150e2c": "음성 인식 모드",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
+index d925c50..b52953a 100644
+--- a/apps/web/src/i18n/translations/pl.json
++++ b/apps/web/src/i18n/translations/pl.json
+@@ -22307,9 +22307,6 @@
+   "7a04546cd84a02fd": "Model załaduje się ponownie przy następnej transkrypcji.",
+   "dc6f407ba5e69d41": "Model w pamięci",
+   "eeb001ea5e6cefc8": "Nie udało się zwolnić modelu z pamięci",
+-  "ab732b0fa2fbcd09": "Transkrypcja na bieżąco",
+-  "79223fd2dc2e037f": "Transkrybuje w trakcie nagrywania. W obu trybach szkic aktualizuje się dopiero po zatrzymaniu. Wyłącz, aby transkrybować po zatrzymaniu, co może pomóc, gdy transkrypcja nie nadąża.",
+-  "8fa4062d32019264": "Ten model nie obsługuje natywnego streamowania.",
+   "4bf3d831ca39ec14": "Sprzęt",
+   "35ed9ff75aeec07f": "Auto używa GPU środowiska, gdy je ma.",
+   "8ba0ddb6979fa0a7": "Nie udało się zmienić sprzętu transkrypcji",
+@@ -22668,7 +22665,6 @@
+   "38657e412d1087e0": "mowa głos stt pobierz whisper parakeet canary moonshine dokładność szybkość test wydajności języki",
+   "9bd6e73a2b1ac6a1": "Sprzęt transkrypcji i zwalnianie modelu",
+   "e2b3e1ffabd297cf": "mowa głos stt zaawansowane gpu cpu przyspieszenie pamięć zwolnij bezczynność",
+-  "0a12250d0feedcf4": "mowa głos stt zaawansowane natywny podgląd na żywo partia po zatrzymaniu wolno opóźnienie",
+   "52acf53fb73c5091": "testuj mikrofon audio odtwarzanie pętla zapis wejście poziom",
+   "5d7351a5d05c8872": "Testuj model",
+   "4ee4305040332225": "testuj głos mowa model transkrypcja rozpoznawanie",
+@@ -25067,5 +25063,10 @@
+   "020d18c320e5dd3f": "Przenieś niżej",
+   "f706aecb14cff5d5": ["Wejście: ", ["tokens"], ", ", ["cached"], " z pamięci podręcznej"],
+   "4dfea773d58f15a8": ["Wejście: ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["Wyjście: ", ["tokens"]]
++  "a9de1f058a7e1f55": ["Wyjście: ", ["tokens"]],
++  "444a529b12ece6f1": "Tryb",
++  "854ab88d0e4ced3b": "Na żywo",
++  "c887e3105afb7473": "Po nagraniu",
++  "c6888e7a24150e2c": "Tryb transkrypcji",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
+index 99d5da8..fd19d1c 100644
+--- a/apps/web/src/i18n/translations/pt-BR.json
++++ b/apps/web/src/i18n/translations/pt-BR.json
+@@ -20825,9 +20825,6 @@
+   "7a04546cd84a02fd": "O modelo será recarregado na próxima transcrição.",
+   "dc6f407ba5e69d41": "Modelo na memória",
+   "eeb001ea5e6cefc8": "Não foi possível liberar o modelo",
+-  "ab732b0fa2fbcd09": "Transcrição em streaming",
+-  "79223fd2dc2e037f": "Transcreve durante a gravação. Nos dois modos, o rascunho só é atualizado depois que você para. Desative para transcrever depois de parar, o que pode ajudar quando a transcrição fica para trás.",
+-  "8fa4062d32019264": "Este modelo não suporta streaming nativo.",
+   "4bf3d831ca39ec14": "Hardware",
+   "35ed9ff75aeec07f": "Automático usa a GPU do ambiente quando houver uma.",
+   "8ba0ddb6979fa0a7": "Não foi possível alterar o hardware de transcrição",
+@@ -21182,7 +21179,6 @@
+   "38657e412d1087e0": "fala voz stt baixar whisper parakeet canary moonshine precisão velocidade benchmark idiomas",
+   "9bd6e73a2b1ac6a1": "Hardware de transcrição e descarregamento do modelo",
+   "e2b3e1ffabd297cf": "fala voz stt avançado gpu cpu aceleração memória descarregar ocioso",
+-  "0a12250d0feedcf4": "fala voz stt avançado nativo pré-visualização ao vivo lote depois de parar lento atraso",
+   "52acf53fb73c5091": "testar microfone áudio reprodução loopback gravar nível de entrada",
+   "5d7351a5d05c8872": "Testar modelo",
+   "4ee4305040332225": "testar voz fala modelo transcrição reconhecimento",
+@@ -23429,5 +23425,10 @@
+   "020d18c320e5dd3f": "Mover para baixo",
+   "f706aecb14cff5d5": ["Entrada: ", ["tokens"], ", ", ["cached"], " em cache"],
+   "4dfea773d58f15a8": ["Entrada: ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["Saída: ", ["tokens"]]
++  "a9de1f058a7e1f55": ["Saída: ", ["tokens"]],
++  "444a529b12ece6f1": "Modo",
++  "854ab88d0e4ced3b": "Ao vivo",
++  "c887e3105afb7473": "Após a gravação",
++  "c6888e7a24150e2c": "Modo de transcrição",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
+index d1bdbc7..1b36d88 100644
+--- a/apps/web/src/i18n/translations/ru.json
++++ b/apps/web/src/i18n/translations/ru.json
+@@ -22136,9 +22136,6 @@
+   "7a04546cd84a02fd": "Модель загрузится при следующей транскрипции.",
+   "dc6f407ba5e69d41": "Модель в памяти",
+   "eeb001ea5e6cefc8": "Не удалось выгрузить модель",
+-  "ab732b0fa2fbcd09": "Потоковая расшифровка",
+-  "79223fd2dc2e037f": "Расшифровывать во время записи. В обоих режимах черновик обновится только после остановки. Выключите, чтобы расшифровывать после остановки; это может помочь, если расшифровка отстаёт.",
+-  "8fa4062d32019264": "Эта модель не поддерживает нативный потоковый режим.",
+   "4bf3d831ca39ec14": "Оборудование",
+   "35ed9ff75aeec07f": "«Авто» использует GPU окружения, если он есть.",
+   "8ba0ddb6979fa0a7": "Не удалось изменить оборудование для расшифровки",
+@@ -22491,7 +22488,6 @@
+   "38657e412d1087e0": "речь голос stt скачать whisper parakeet canary moonshine точность скорость тест языки",
+   "9bd6e73a2b1ac6a1": "Оборудование расшифровки и выгрузка модели",
+   "e2b3e1ffabd297cf": "речь голос stt дополнительно gpu cpu ускорение память выгрузка простой",
+-  "0a12250d0feedcf4": "речь голос stt дополнительно нативный живой предпросмотр пакетно после остановки медленно задержка",
+   "52acf53fb73c5091": "проверка микрофон звук воспроизведение петля запись уровень входа",
+   "5d7351a5d05c8872": "Проверить модель",
+   "4ee4305040332225": "проверка голос речь модель расшифровка распознавание",
+@@ -24913,5 +24909,10 @@
+   "020d18c320e5dd3f": "Переместить вниз",
+   "f706aecb14cff5d5": ["Ввод: ", ["tokens"], ", ", ["cached"], " из кэша"],
+   "4dfea773d58f15a8": ["Ввод: ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["Вывод: ", ["tokens"]]
++  "a9de1f058a7e1f55": ["Вывод: ", ["tokens"]],
++  "444a529b12ece6f1": "Режим",
++  "854ab88d0e4ced3b": "В реальном времени",
++  "c887e3105afb7473": "После записи",
++  "c6888e7a24150e2c": "Режим транскрибации",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
+index e2a657f..5856a08 100644
+--- a/apps/web/src/i18n/translations/sv.json
++++ b/apps/web/src/i18n/translations/sv.json
+@@ -20701,9 +20701,6 @@
+   "7a04546cd84a02fd": "Modellen läses in igen nästa gång du transkriberar.",
+   "dc6f407ba5e69d41": "Modell i minnet",
+   "eeb001ea5e6cefc8": "Det gick inte att frigöra modellen",
+-  "ab732b0fa2fbcd09": "Strömmande transkribering",
+-  "79223fd2dc2e037f": "Transkribera under inspelningen. Oavsett inställning uppdateras utkastet först när du stoppar. Stäng av för att transkribera efter att du stoppat, vilket kan hjälpa när transkriberingen ligger efter.",
+-  "8fa4062d32019264": "Den här modellen stöder inte inbyggd strömning.",
+   "4bf3d831ca39ec14": "Maskinvara",
+   "35ed9ff75aeec07f": "Auto använder miljöns GPU om den har en.",
+   "8ba0ddb6979fa0a7": "Kunde inte ändra maskinvara för transkribering",
+@@ -21049,7 +21046,6 @@
+   "38657e412d1087e0": "tal röst stt ladda ner whisper parakeet canary moonshine noggrannhet hastighet benchmark språk",
+   "9bd6e73a2b1ac6a1": "Maskinvara för transkribering och urladdning av modeller",
+   "e2b3e1ffabd297cf": "tal röst stt avancerat gpu cpu acceleration minne avlasta inaktiv",
+-  "0a12250d0feedcf4": "tal röst stt avancerat inbyggd live förhandsvisning batch efter stopp långsam fördröjning",
+   "52acf53fb73c5091": "testa mikrofon ljud uppspelning loopback spela in indatanivå",
+   "5d7351a5d05c8872": "Testa modell",
+   "4ee4305040332225": "testa röst tal modell transkribering igenkänning",
+@@ -23262,5 +23258,10 @@
+   "020d18c320e5dd3f": "Flytta ned",
+   "f706aecb14cff5d5": ["Indata: ", ["tokens"], ", ", ["cached"], " cachade"],
+   "4dfea773d58f15a8": ["Indata: ", ["tokens"]],
+-  "a9de1f058a7e1f55": ["Utdata: ", ["tokens"]]
++  "a9de1f058a7e1f55": ["Utdata: ", ["tokens"]],
++  "444a529b12ece6f1": "Läge",
++  "854ab88d0e4ced3b": "Live",
++  "c887e3105afb7473": "Efter inspelning",
++  "c6888e7a24150e2c": "Transkriberingsläge",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index 304e4f6..ef16052 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -19443,9 +19443,6 @@
+   "7a04546cd84a02fd": "下次转录时会重新加载模型。",
+   "dc6f407ba5e69d41": "模型内存",
+   "eeb001ea5e6cefc8": "无法卸载模型",
+-  "ab732b0fa2fbcd09": "流式转写",
+-  "79223fd2dc2e037f": "边录音边转写。无论是否开启，草稿都要等到停止录音后才会更新。关闭后会在停止录音后转写，适合转写跟不上录音的情况。",
+-  "8fa4062d32019264": "此模型不支持原生流式转写。",
+   "4bf3d831ca39ec14": "硬件",
+   "35ed9ff75aeec07f": "选择“自动”时，环境有 GPU 就会使用 GPU。",
+   "8ba0ddb6979fa0a7": "无法更改转写硬件",
+@@ -19781,7 +19778,6 @@
+   "38657e412d1087e0": "语音 stt 下载 whisper parakeet canary moonshine 准确率 速度 基准 语言",
+   "9bd6e73a2b1ac6a1": "转写硬件与模型内存释放",
+   "e2b3e1ffabd297cf": "语音 stt 高级 gpu cpu 加速 内存 卸载 空闲",
+-  "0a12250d0feedcf4": "语音 stt 高级 原生 实时预览 批量 停止后 慢 延迟",
+   "52acf53fb73c5091": "测试 麦克风 音频 回放 回环 录音 输入电平",
+   "5d7351a5d05c8872": "测试模型",
+   "4ee4305040332225": "测试 语音 模型 转写 识别",
+@@ -21838,5 +21834,10 @@
+   "020d18c320e5dd3f": "下移",
+   "f706aecb14cff5d5": ["输入：", ["tokens"], ", ", ["cached"], " 已缓存"],
+   "4dfea773d58f15a8": ["输入：", ["tokens"]],
+-  "a9de1f058a7e1f55": ["输出：", ["tokens"]]
++  "a9de1f058a7e1f55": ["输出：", ["tokens"]],
++  "444a529b12ece6f1": "模式",
++  "854ab88d0e4ced3b": "实时",
++  "c887e3105afb7473": "录音后",
++  "c6888e7a24150e2c": "转写模式",
++  "f0b181985242a0dc": "speech voice stt native live preview batch after recording"
+ }
+diff --git a/apps/web/src/speech/browserVoiceInput.browser.test.ts b/apps/web/src/speech/browserVoiceInput.browser.test.ts
+index 48fb5ea..a2f4fce 100644
+--- a/apps/web/src/speech/browserVoiceInput.browser.test.ts
++++ b/apps/web/src/speech/browserVoiceInput.browser.test.ts
+@@ -233,13 +233,13 @@ it("streams the opening audio in order when the destination becomes ready during
+ });
+ 
+ it.each([
+-  { native: true, enabled: true, buffered: true, live: true },
+-  { native: true, enabled: false, buffered: true, live: false },
+-  { native: false, enabled: false, buffered: true, live: true },
+-  { native: false, enabled: false, buffered: false, live: false },
++  { native: true, enabled: true, translating: false, live: true },
++  { native: true, enabled: false, translating: false, live: false },
++  { native: false, enabled: true, translating: false, live: false },
++  { native: true, enabled: true, translating: true, live: false },
+ ])(
+   "selects the destination model's processing path: %j",
+-  async ({ native, enabled, buffered, live }) => {
++  async ({ native, enabled, translating, live }) => {
+     const sockets: string[] = [];
+     using _socket = stubGlobal(
+       "WebSocket",
+@@ -257,7 +257,7 @@ it.each([
+         return Response.json({
+           ...status,
+           supportsStreaming: native,
+-          supportsBufferedStreaming: buffered,
++          supportsBufferedStreaming: true,
+         });
+       if (request.url.includes("/api/auth/websocket-ticket/"))
+         return Response.json({ ticket: "stream-ticket", expiresAt: "2030-01-01T00:00:00.000Z" });
+@@ -271,7 +271,7 @@ it.each([
+       getStreamingEnabled: () => enabled,
+       getTranscriptionOptions: () => ({
+         ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+-        speechTranslateToEnglish: true,
++        speechTranslateToEnglish: translating,
+         speechLanguage: "fr",
+       }),
+       getMicrophoneId: () => "",
+@@ -280,10 +280,69 @@ it.each([
+       onError() {},
+     });
+     const transcription = await platform.transcriber.prepare({ signal: abort.signal });
+-    await vi.waitFor(() => expect(transcription.locale).toBe(native && enabled ? "fr" : "en"));
++    await vi.waitFor(() => expect(transcription.locale).toBe(translating ? "en" : "fr"));
+     expect(Boolean(transcription.streaming)).toBe(live);
+     expect(sockets).toEqual(
+       live ? ["wss://transcription.example.test/ws/voice?wsTicket=stream-ticket"] : [],
+     );
+   },
+ );
++
++it.each([
++  { cloudProvider: "openai", capable: true, translating: false, live: true },
++  { cloudProvider: "openai", capable: undefined, translating: false, live: false },
++  { cloudProvider: "openai", capable: true, translating: true, live: false },
++  { cloudProvider: "xai", capable: true, translating: false, live: false },
++] as const)(
++  "requires an explicit OpenAI realtime capability for a live stream: %j",
++  async ({ cloudProvider, capable, translating, live }) => {
++    const starts: unknown[] = [];
++    using _socket = stubGlobal(
++      "WebSocket",
++      class extends EventTarget {
++        constructor() {
++          super();
++          queueMicrotask(() => this.dispatchEvent(new Event("open")));
++        }
++        send(data: string) {
++          starts.push(JSON.parse(data));
++        }
++        close() {}
++      },
++    );
++    using _network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
++      const request = new Request(input, init);
++      if (request.url.endsWith("/api/voice/cloud/keys"))
++        return Response.json({ openai: true, xai: true });
++      if (request.url.includes("/api/auth/websocket-ticket/"))
++        return Response.json({ ticket: "stream-ticket", expiresAt: "2030-01-01T00:00:00.000Z" });
++      throw new Error(`Unexpected request: ${request.url}`);
++    });
++    const abort = new AbortController();
++    using _abort = { [Symbol.dispose]: () => abort.abort() };
++    const platform = createBrowserVoiceInputPlatform({
++      prepared,
++      cloudProvider,
++      openAiRealtimeTranscription: capable,
++      hasAudioConsent: () => true,
++      getStreamingEnabled: () => true,
++      getTranscriptionOptions: () => ({
++        ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
++        speechTranslateToEnglish: translating,
++        speechLanguage: "fr",
++      }),
++      getMicrophoneId: () => "",
++      onLevel() {},
++      onText() {},
++      onError() {},
++    });
++    const transcription = await platform.transcriber.prepare({ signal: abort.signal });
++    await vi.waitFor(() => expect(transcription.locale).toBe("fr"));
++    expect(Boolean(transcription.streaming)).toBe(live);
++    expect(starts).toEqual(
++      live
++        ? [expect.objectContaining({ type: "start", transcriptionMode: "openai-realtime" })]
++        : [],
++    );
++  },
++);
+diff --git a/apps/web/src/speech/browserVoiceInput.ts b/apps/web/src/speech/browserVoiceInput.ts
+index b75692d..00f5c9e 100644
+--- a/apps/web/src/speech/browserVoiceInput.ts
++++ b/apps/web/src/speech/browserVoiceInput.ts
+@@ -36,6 +36,7 @@ export function createBrowserVoiceInputPlatform(input: {
+   readonly hasAudioConsent: () => boolean;
+   readonly getTranscriptionOptions: () => SpeechTranscriptionOptions;
+   readonly getStatusListener?: () => ((status: EnvironmentSpeechStatus) => void) | undefined;
++  readonly openAiRealtimeTranscription?: boolean | undefined;
+   readonly getStreamingEnabled: () => boolean;
+   /** False when the recording's editor shows no live transcript. */
+   readonly getPartialText?: () => boolean;
+@@ -85,6 +86,28 @@ export function createBrowserVoiceInputPlatform(input: {
+         });
+       }
+     };
++    const openStreaming = async (
++      audioEncoding: "pcm16" | "float32",
++      transcriptionMode?: "openai-realtime",
++    ) => {
++      if (!canStream()) return undefined;
++      const url = await runEnvironmentSpeech(
++        getEnvironmentSpeechStreamUrl(input.prepared),
++        options,
++      );
++      if (!canStream()) return undefined;
++      return openSpeechStream({
++        url,
++        canSend: input.hasAudioConsent,
++        options: recordingOptions,
++        audioEncoding,
++        transcriptionMode,
++        partialText: input.getPartialText?.() ?? true,
++        signal: options.signal,
++        onText: input.onText,
++        onError: (error) => input.onError(error.message),
++      });
++    };
+     if (input.cloudProvider) {
+       if (input.cloudProvider === "openrouter" && !input.cloudModel)
+         throw new VoiceTranscriptionError({
+@@ -96,9 +119,17 @@ export function createBrowserVoiceInputPlatform(input: {
+         options,
+       );
+       throwIfVoiceTranscriptionAborted(options.signal);
++      const streaming =
++        input.cloudProvider === "openai" &&
++        input.openAiRealtimeTranscription === true &&
++        streamingEnabled &&
++        !recordingOptions.speechTranslateToEnglish
++          ? await openStreaming("float32", "openai-realtime")
++          : undefined;
+       return {
+         locale: effectiveSpeechLanguage(cloudSpeechLanguages, recordingOptions.speechLanguage),
+         transcribe: transcribeRecording,
++        ...(streaming ? { streaming } : {}),
+       };
+     }
+     const status = await runEnvironmentSpeech(getEnvironmentSpeechStatus(input.prepared), options);
+@@ -121,31 +152,15 @@ export function createBrowserVoiceInputPlatform(input: {
+           recordingOptions.speechLanguage,
+         )
+       : "auto";
+-    const nativeStreaming = status.supportsStreaming && streamingEnabled;
+-    const batchLocale =
+-      status.supportsTranslation && recordingOptions.speechTranslateToEnglish ? "en" : language;
+-    const batch = { locale: batchLocale, transcribe: transcribeRecording };
+-    if (
+-      !canStream() ||
+-      (status.supportsStreaming ? !nativeStreaming : !status.supportsBufferedStreaming)
+-    ) {
+-      return batch;
+-    }
+-    const url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.prepared), options);
+-    if (!canStream()) return batch;
++    const translating = status.supportsTranslation && recordingOptions.speechTranslateToEnglish;
++    const streaming =
++      status.supportsStreaming && streamingEnabled && !translating
++        ? await openStreaming(status.supportsStreamPcm16 ? "pcm16" : "float32")
++        : undefined;
+     return {
+-      locale: nativeStreaming ? language : batchLocale,
++      locale: translating ? "en" : language,
+       transcribe: transcribeRecording,
+-      streaming: openSpeechStream({
+-        url,
+-        canSend: input.hasAudioConsent,
+-        options: recordingOptions,
+-        audioEncoding: status.supportsStreamPcm16 ? "pcm16" : "float32",
+-        partialText: input.getPartialText?.() ?? true,
+-        signal: options.signal,
+-        onText: input.onText,
+-        onError: (error) => input.onError(error.message),
+-      }),
++      ...(streaming ? { streaming } : {}),
+     };
+   });
+ }
+diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx b/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
+index e1bbbd7..ada013e 100644
+--- a/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
++++ b/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
+@@ -12,10 +12,12 @@ import {
+   type ProjectId,
+   type SpeechCustomWords,
+   type SpeechPostProcessingOptions,
++  type SpeechStreamText,
+   type SpeechTranscriptionOptions,
+ } from "@t3tools/contracts";
+ 
+ import { act, render, stubGlobal } from "../../test/render";
++import { ComposerDictationPreview } from "../components/chat/ComposerSpeechButton";
+ import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
+ import { VoiceInputSetup } from "../components/chat/VoiceInputSetup";
+ import type { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
+@@ -54,6 +56,7 @@ const mocks = vi.hoisted(() => ({
+   cleanupDraft: vi.fn(),
+   cleanupOptions: [] as SpeechPostProcessingOptions[],
+   recordingOptions: [] as SpeechTranscriptionOptions[],
++  publishPartial: null as ((text: SpeechStreamText) => void) | null,
+   projectWords: {} as Record<string, SpeechCustomWords>,
+   transcripts: [] as Array<string | Error>,
+   committed: vi.fn(),
+@@ -202,6 +205,7 @@ function mockPlatform(
+     transcriber: {
+       prepare: async () => {
+         mocks.recordingOptions.push(input.getTranscriptionOptions());
++        mocks.publishPartial = input.getPartialText?.() ? input.onText : null;
+         return {
+           locale: "en",
+           transcribe: async () => {
+@@ -226,6 +230,7 @@ const THREAD_ENV = "thread-env";
+ 
+ function setup(options: { readonly destination?: string | null } = {}) {
+   mocks.settings = {};
++  mocks.publishPartial = null;
+   setDestination(options.destination ?? null);
+   if (!options.destination) localStorage.removeItem("t3code:voice-audio-grant:v1");
+   chooseTranscriptCleanup(false);
+@@ -271,6 +276,7 @@ function Probe(props: {
+   readonly projectName?: string;
+   readonly cleanup?: boolean;
+   readonly showWizard?: boolean;
++  readonly showPreview?: boolean;
+   readonly ownerKey?: string;
+   readonly persistent?: boolean;
+ }) {
+@@ -280,6 +286,7 @@ function Probe(props: {
+     projectName: props.projectName,
+     cleanup: props.cleanup,
+     ownerKey: props.ownerKey ?? "draft",
++    ...(props.showPreview ? { readsActivity: false, partialText: true } : {}),
+     persistentDraft: props.persistent
+       ? {
+           readStoredText: () => mocks.storedDraft,
+@@ -298,6 +305,7 @@ function Probe(props: {
+   useLayoutEffect(() => {
+     mocks.voice = value;
+   });
++  if (props.showPreview) return <ComposerDictationPreview ownerKey={props.ownerKey ?? "draft"} />;
+   return props.showWizard ? (
+     <VoiceInputSetup
+       {...value.setup}
+@@ -676,6 +684,24 @@ it("cleans text on a cloud-only draft environment only while cleanup is separate
+   expect(mocks.cleanupCalls).toHaveLength(1);
+ });
+ 
++it("previews partial dictation without editing the draft and commits the final transcript", async () => {
++  setup({ destination: "env-a" });
++  mocks.transcripts.push("final transcript");
++  await using screen = await render(<Probe showPreview />);
++  await act(() => mocks.voice.start());
++  const publishPartial = mocks.publishPartial;
++  expect(publishPartial).toBeTypeOf("function");
++  await act(() => publishPartial?.({ committed: "", tentative: "partial transcript" }));
++  await expect.element(screen.getByText("partial transcript")).toBeVisible();
++  expect(mocks.committed).not.toHaveBeenCalled();
++  await act(() => mocks.voice.stop());
++  await expect.element(screen.getByText("partial transcript")).not.toBeInTheDocument();
++  expect(mocks.committed).toHaveBeenCalledExactlyOnceWith("final transcript", {
++    start: 16,
++    end: 16,
++  });
++});
++
+ it("delivers a queued submission for a persistent draft after switching owners", async () => {
+   setup({ destination: "env-a" });
+   const staleSubmit = vi.fn();
+diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.ts b/apps/web/src/speech/useEnvironmentSpeechInput.ts
+index e60e10e..5b1916f 100644
+--- a/apps/web/src/speech/useEnvironmentSpeechInput.ts
++++ b/apps/web/src/speech/useEnvironmentSpeechInput.ts
+@@ -107,6 +107,8 @@ type HookInput = {
+   readonly inlineSetup?: boolean | undefined;
+   /** False for editors that show neither the level nor live text, sparing them the many updates a second. */
+   readonly readsActivity?: boolean | undefined;
++  /** Requests live text when a child subscribes separately from the editor. */
++  readonly partialText?: boolean | undefined;
+   /** False keeps the transcript off the cleanup provider even when cleanup is on; the model test uses it. */
+   readonly cleanup?: boolean | undefined;
+   readonly readDraft: () => DraftInput;
+@@ -168,6 +170,10 @@ export function useVoiceTranscriptionDestination() {
+     environmentId,
+     ...(device ? { device: true, onDevice: appleSpeechAvailable } : {}),
+     ...(provider ? { cloudProvider: provider } : {}),
++    ...(provider === "openai" &&
++    environment?.serverConfig?.environment.capabilities.openAiRealtimeTranscription === true
++      ? { openAiRealtimeTranscription: true }
++      : {}),
+     ...(model ? { cloudModel: model } : {}),
+     grantId: grant?.id ?? null,
+     label: device
+@@ -227,6 +233,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+     onDevice,
+     cloudProvider,
+     cloudModel,
++    openAiRealtimeTranscription: destination.openAiRealtimeTranscription,
+   });
+   const snapshot = useVoiceInputSessionSnapshot(session);
+   const owns = snapshot.target?.ownerKey === input.ownerKey;
+@@ -350,7 +357,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+         clientSettings: current.clientSettings,
+         cleanup: current.input.cleanup !== false,
+         cleanupPrepared: current.cleanupPrepared,
+-        partialText: current.input.readsActivity !== false,
++        partialText: current.input.partialText ?? current.input.readsActivity !== false,
+       };
+     };
+     // Once this editor shows another draft, its environment and cleanup must not see this one.
+diff --git a/apps/web/src/speech/voiceInputSession.ts b/apps/web/src/speech/voiceInputSession.ts
+index 8c7d22e..6fb68aa 100644
+--- a/apps/web/src/speech/voiceInputSession.ts
++++ b/apps/web/src/speech/voiceInputSession.ts
+@@ -19,7 +19,7 @@ import type {
+   SpeechStreamText,
+   SpeechTranscriptionOptions,
+ } from "@t3tools/contracts";
+-import { DEFAULT_CLIENT_SETTINGS, EnvironmentInternalError } from "@t3tools/contracts";
++import { EnvironmentInternalError } from "@t3tools/contracts";
+ import { resolveSpeechVocabulary } from "@t3tools/shared/speech";
+ import * as Schema from "effect/Schema";
+ import { useEffect, useSyncExternalStore } from "react";
+@@ -89,6 +89,7 @@ type SessionKey = {
+   readonly prepared: PreparedConnection | null;
+   readonly grantId: string;
+   readonly cloudProvider: CloudSpeechProvider | undefined;
++  readonly openAiRealtimeTranscription: boolean | undefined;
+   readonly cloudModel: CloudSpeechModelId | undefined;
+ };
+ 
+@@ -150,8 +151,7 @@ export class VoiceInputSession {
+       hasAudioConsent,
+       getStatusListener: () => this.onSpeechStatus,
+       getStreamingEnabled: () =>
+-        this.target?.readContext().clientSettings.speechStreaming ??
+-        DEFAULT_CLIENT_SETTINGS.speechStreaming,
++        this.target?.readContext().clientSettings.speechTranscriptionMode === "live",
+       getPartialText: () => this.target?.readContext().partialText ?? true,
+       getTranscriptionOptions: (): SpeechTranscriptionOptions => {
+         const context = this.target?.readContext();
+@@ -201,6 +201,7 @@ export class VoiceInputSession {
+           ...platformInput,
+           prepared: key.prepared,
+           cloudProvider: key.cloudProvider,
++          openAiRealtimeTranscription: key.openAiRealtimeTranscription,
+           cloudModel: key.cloudModel,
+           onText: (preview) => {
+             if (!this.disposed) this.publishActivity({ ...this.activity, preview });
+@@ -427,6 +428,7 @@ function sameKey(session: VoiceInputSession, key: SessionKey): boolean {
+     session.key.prepared === key.prepared &&
+     session.key.grantId === key.grantId &&
+     session.key.cloudProvider === key.cloudProvider &&
++    session.key.openAiRealtimeTranscription === key.openAiRealtimeTranscription &&
+     session.key.cloudModel === key.cloudModel
+   );
+ }
+@@ -467,18 +469,27 @@ export function useRetainedVoiceInputSession(input: {
+   readonly grantId: string | null;
+   readonly onDevice?: boolean | undefined;
+   readonly cloudProvider?: CloudSpeechProvider | undefined;
++  readonly openAiRealtimeTranscription?: boolean | undefined;
+   readonly cloudModel?: CloudSpeechModelId | undefined;
+ }): VoiceInputSession | null {
+-  const { grantId, cloudProvider, cloudModel } = input;
++  const { grantId, cloudProvider, cloudModel, openAiRealtimeTranscription } = input;
+   const prepared = input.onDevice ? null : input.prepared;
+   const ready = (input.onDevice === true || prepared !== null) && grantId !== null;
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retains the shared recording session for this destination while mounted
+   useEffect(() => {
+     if (!ready || !grantId || typeof navigator === "undefined") return;
+-    return retainVoiceInputSession({ prepared, grantId, cloudProvider, cloudModel });
+-  }, [ready, prepared, grantId, cloudProvider, cloudModel]);
++    return retainVoiceInputSession({
++      prepared,
++      grantId,
++      cloudProvider,
++      cloudModel,
++      openAiRealtimeTranscription,
++    });
++  }, [ready, prepared, grantId, cloudProvider, cloudModel, openAiRealtimeTranscription]);
+   return useSyncExternalStore(subscribeRegistry, () =>
+-    ready && grantId ? findSession({ prepared, grantId, cloudProvider, cloudModel }) : null,
++    ready && grantId
++      ? findSession({ prepared, grantId, cloudProvider, cloudModel, openAiRealtimeTranscription })
++      : null,
+   );
+ }
+ 
+@@ -513,6 +524,15 @@ export function useVoiceInputSessionActivity(
+   );
+ }
+ 
++export function useVoiceInputSessionPreview(
++  session: VoiceInputSession | null,
++  ownerKey: string,
++): SpeechStreamText | null {
++  return useSyncExternalStore(session?.subscribeActivity ?? noSubscription, () =>
++    session?.ownerKey === ownerKey ? session.getActivity().preview : null,
++  );
++}
++
+ // Editors register the owner they show, so the indicator appears only while its draft is off screen.
+ const presentedOwners = new Map<string, number>();
+ const presentationListeners = new Set<() => void>();
+diff --git a/packages/client-runtime/src/voice-input/stream.test.ts b/packages/client-runtime/src/voice-input/stream.test.ts
+index f5b898a..04b14ef 100644
+--- a/packages/client-runtime/src/voice-input/stream.test.ts
++++ b/packages/client-runtime/src/voice-input/stream.test.ts
+@@ -21,7 +21,11 @@ class TestSocket extends EventTarget {
+ function connect(
+   bufferedAudio?: Float32Array,
+   canSend = () => true,
+-  wire: { readonly audioEncoding?: "pcm16"; readonly partialText?: boolean } = {},
++  wire: {
++    readonly audioEncoding?: "pcm16";
++    readonly partialText?: boolean;
++    readonly transcriptionMode?: "openai-realtime";
++  } = {},
+ ) {
+   const socket = new TestSocket();
+   const abort = new AbortController();
+@@ -78,6 +82,24 @@ it("drains ordered PCM before finishing and replaces tentative hypotheses", asyn
+   expect(socket.closed).toBe(true);
+ });
+ 
++it("receives realtime text without advancing the audio acknowledgement window", async () => {
++  const { socket, stream, onText } = connect(undefined, undefined, {
++    transcriptionMode: "openai-realtime",
++  });
++  stream.feed(new Float32Array([0.1]));
++  stream.feed(new Float32Array([0.2]));
++  stream.feed(new Float32Array([0.3]));
++  const final = stream.finish();
++  const partial = { committed: "", tentative: "hello" };
++  socket.receive({ type: "transcript", text: partial });
++  expect(onText).toHaveBeenCalledExactlyOnceWith(partial);
++  expect(socket.sent).toHaveLength(2);
++  socket.receive({ type: "update", revision: 1, text: null });
++  expect(socket.sent[3]).toBe('{"type":"finish"}');
++  socket.receive({ type: "finished", text: "hello world" });
++  await expect(final).resolves.toBe("hello world");
++});
++
+ it.each(["cancel", "revoke"])("does not send queued frames after %s", async (action) => {
+   let allowed = true;
+   const { socket, stream, abort, onText } = connect(undefined, () => allowed);
+diff --git a/packages/client-runtime/src/voice-input/stream.ts b/packages/client-runtime/src/voice-input/stream.ts
+index 02f964b..4f2a3f1 100644
+--- a/packages/client-runtime/src/voice-input/stream.ts
++++ b/packages/client-runtime/src/voice-input/stream.ts
+@@ -21,6 +21,7 @@ export function openSpeechStream(input: {
+   readonly audioEncoding?: SpeechAudioEncoding;
+   /** False asks the environment to acknowledge audio without transcript text. */
+   readonly partialText?: boolean;
++  readonly transcriptionMode?: "openai-realtime" | undefined;
+   readonly signal: AbortSignal;
+   readonly canSend: () => boolean;
+   readonly onText: (text: SpeechStreamText) => void;
+@@ -91,6 +92,7 @@ export function openSpeechStream(input: {
+           type: "start",
+           options: input.options,
+           ...(input.audioEncoding === "pcm16" ? { audioEncoding: "pcm16" } : {}),
++          ...(input.transcriptionMode ? { transcriptionMode: input.transcriptionMode } : {}),
+           ...(input.partialText === false ? { partialText: false } : {}),
+         }),
+       );
+@@ -117,6 +119,11 @@ export function openSpeechStream(input: {
+           pump();
+           if (inFlight.length || finishSent) armTimeout();
+           break;
++        case "transcript":
++          if (!isReady || input.transcriptionMode !== "openai-realtime")
++            throw translatableError(msg("Unexpected speech stream response."));
++          if (input.partialText !== false) input.onText(message.text);
++          break;
+         case "finished":
+           if (!finishSent) throw translatableError(msg("Unexpected speech stream response."));
+           closed = true;
+diff --git a/packages/contracts/src/environment.ts b/packages/contracts/src/environment.ts
+index f77598e..505635d 100644
+--- a/packages/contracts/src/environment.ts
++++ b/packages/contracts/src/environment.ts
+@@ -240,6 +240,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
+   /** Server can transcribe 16 kHz mono PCM audio on the environment machine. */
+   voiceTranscription: Schema.optionalKey(Schema.Boolean),
+   cloudVoiceTranscription: Schema.optionalKey(Schema.Boolean),
++  /** Accepts the OpenAI realtime transcription mode on /ws/voice. */
++  openAiRealtimeTranscription: Schema.optionalKey(Schema.Boolean),
+   /** Server reads 16-bit PCM voice uploads; older servers read only Float32 and reject them. */
+   voicePcm16: Schema.optionalKey(Schema.Boolean),
+   /**
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index e37a63e..0ee8954 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -404,6 +404,8 @@ export type ModelPreferences = {
+ export const VoiceShortcutMode = Schema.Literals(["auto", "hold", "toggle"]);
+ export type VoiceShortcutMode = typeof VoiceShortcutMode.Type;
+ 
++export const SpeechTranscriptionMode = Schema.Literals(["after-recording", "live"]);
++
+ export const VoiceMicrophoneEntry = Schema.Union([
+   Schema.Struct({ kind: Schema.Literal("default") }),
+   Schema.Struct({ kind: Schema.Literal("device"), deviceId: Schema.String, label: Schema.String }),
+@@ -625,6 +627,9 @@ export const ClientSettingsSchema = Schema.Struct({
+   speechCustomWords: SpeechCustomWords.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+   speechSilenceFiltering: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+   speechStreaming: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
++  speechTranscriptionMode: SpeechTranscriptionMode.pipe(
++    Schema.withDecodingDefault(Effect.succeed("after-recording")),
++  ),
+   speechRemoveFillerWords: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+   speechPostProcessingPrompt: SpeechPostProcessingPromptSettings.pipe(
+     Schema.withDecodingDefault(
+@@ -2555,6 +2560,7 @@ export const ClientSettingsPatch = Schema.Struct({
+   speechCustomWords: Schema.optionalKey(SpeechCustomWords),
+   speechSilenceFiltering: Schema.optionalKey(Schema.Boolean),
+   speechStreaming: Schema.optionalKey(Schema.Boolean),
++  speechTranscriptionMode: Schema.optionalKey(SpeechTranscriptionMode),
+   speechRemoveFillerWords: Schema.optionalKey(Schema.Boolean),
+   speechPostProcessingPrompt: Schema.optionalKey(SpeechPostProcessingPromptSettings),
+   speechCorrectionWord: Schema.optionalKey(SpeechCorrectionCue),
+diff --git a/packages/contracts/src/speech.ts b/packages/contracts/src/speech.ts
+index 7a5dfc3..27626ff 100644
+--- a/packages/contracts/src/speech.ts
++++ b/packages/contracts/src/speech.ts
+@@ -417,6 +417,7 @@ export type SpeechAudioEncoding = typeof SpeechAudioEncoding.Type;
+ export const SpeechStreamCommand = Schema.Union([
+   Schema.Struct({
+     type: Schema.Literal("start"),
++    transcriptionMode: Schema.optionalKey(Schema.Literal("openai-realtime")),
+     options: SpeechTranscriptionOptions,
+     audioEncoding: SpeechAudioEncoding.pipe(
+       Schema.withDecodingDefault(Effect.succeed("float32" as const)),
+@@ -440,6 +441,8 @@ export const SpeechStreamEvent = Schema.Union([
+     revision: Schema.Int,
+     text: Schema.NullOr(SpeechStreamText),
+   }),
++  /** Realtime text can arrive independently of audio acknowledgments. */
++  Schema.Struct({ type: Schema.Literal("transcript"), text: SpeechStreamText }),
+   Schema.Struct({ type: Schema.Literal("finished"), text: Schema.String }),
+   Schema.Struct({ type: Schema.Literal("error"), message: Schema.String }),
+ ]);

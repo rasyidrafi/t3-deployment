@@ -1,0 +1,12 @@
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -1,6 +1,8 @@
+ /* Clerk injects its component styles into the clerk layer (clerkAppearance.cssLayerName). */
+ @layer theme, base, clerk, components, utilities;
+ @import "tailwindcss";
++@source not "../node_modules";
++@source not "../dist";
+ 
+ /* Resizing changes this value every frame. Only width consumers opt into inheriting it. */
+ @property --resizable-width {

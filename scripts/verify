@@ -31,7 +31,7 @@ export POSTGRES_PASSWORD=unused
 
 # A build must not retag the running release or require real database credentials.
 export T3_WEB_TAG=candidate
-docker compose build web
+node scripts/build-web.mjs
 docker run --rm --entrypoint caddy t3-deployment-web:candidate validate --config /etc/caddy/Caddyfile
 docker run --rm --entrypoint cat t3-deployment-web:candidate /srv/version.json | cmp - .upstream/.t3-source.json
 echo "Verified web image, relay, and migrations."
