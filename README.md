@@ -114,4 +114,18 @@ The web client and the linked T3 server both need the Live patches. On the linke
 
 Set `RAWROUTE_BASE_URL` (HTTPS URL ending in `/v1`) and `RAWROUTE_API_KEY` in the linked server's private environment. Use a key in the intended RawRoute workspace with an enabled Codex OAuth account and no spend cap. Never put the key in Vite variables or the web image.
 
-Open a saved thread with the desired provider, choose the phone control and allow microphone access. WebRTC carries audio to OpenAI. Voice requests enter the current thread's queue and keep its normal permissions. Ending the call stops audio and feedback. Already submitted tasks stay in the thread. The live transcript is temporary. The browser needs HTTPS or localhost.
+Open a saved thread in the patched web client over HTTPS or localhost. Use **Live settings** beside the phone button. Settings stay on this device. No window ID or action approval is saved.
+
+| Mode | What happens |
+|---|---|
+| Live | Talk to GPT Live. Coding requests enter the selected thread’s normal queue, with its existing provider and permissions. Ending the call stops audio and feedback. Submitted tasks remain in the thread. |
+| Skydive (experimental) | Share a screen over H.264 WebRTC, speak or type an instruction, and optionally show ink on the preview. Display capture uses this browser’s screen and is view-only. |
+| Live and Skydive | Start with Live. Use the monitor and phone buttons to switch. The previous peer closes and its control socket must acknowledge closure before the next peer starts. A switch can pass up to 2,000 characters of the latest caption as context. There is a brief interruption. |
+
+Each call uses one media peer and one server control socket to RawRoute. The existing T3 connection carries RPCs. The microphone can be disabled before connecting and enabled during a call. Screen capture requires browser permission. The Skydive protocol adapter is derived from the RawRoute Rosetta fork at `a81a4c2` (`src/realtime/skydive.ts`).
+
+### Optional computer window
+
+To make windows available on a trusted linked host, install CUA Driver on the server PATH, start its daemon in the desktop session and set `T3_LIVE_COMPUTER=1` for the T3 server. This grants clients with both environment maintenance and orchestration operate permissions access to the window list and, during Skydive, window captures and targeted input. Leave it unset on hosts where those clients should not have desktop access.
+
+Select **Window**, press **Refresh** and choose the window before starting. The client requests at most one snapshot per second over the existing T3 connection, then encodes those frames into the same Skydive video track. Check the marked point before choosing **Allow once** or **Deny**. Only single and double clicks are supported. The driver rechecks the window identity and image size, but content can still change before a click. Check the result before retrying an unverified action. End the call to release capture.

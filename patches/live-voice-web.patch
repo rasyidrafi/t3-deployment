@@ -28,10 +28,10 @@ index 40a4e2526c..9a0d72d0b9 100644
                        environmentId={speechInput.transcriptionEnvironmentId}
 diff --git a/apps/web/src/components/chat/LiveCall.browser.test.tsx b/apps/web/src/components/chat/LiveCall.browser.test.tsx
 new file mode 100644
-index 0000000000..19d76ac315
+index 0000000000..56ed365082
 --- /dev/null
 +++ b/apps/web/src/components/chat/LiveCall.browser.test.tsx
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,107 @@
 +import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 +import { expect, it, vi } from "vite-plus/test";
 +import { act, render } from "../../../test/render";
@@ -55,6 +55,7 @@ index 0000000000..19d76ac315
 +  liveStart: mocks.startCommand as never,
 +  liveStop: mocks.stopCommand as never,
 +  liveStatus: mocks.statusCommand as never,
++  liveComputer: {} as never,
 +}));
 +// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- isolate WebRTC controls from the environment transport
 +vi.mock(import("~/state/use-atom-command"), () => ({
@@ -140,24 +141,41 @@ index 0000000000..19d76ac315
 +});
 diff --git a/apps/web/src/components/chat/LiveCall.tsx b/apps/web/src/components/chat/LiveCall.tsx
 new file mode 100644
-index 0000000000..a7bc094ff2
+index 0000000000..cd7643cf1a
 --- /dev/null
 +++ b/apps/web/src/components/chat/LiveCall.tsx
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,653 @@
 +import { useEffect, useRef, useState } from "react";
 +import { useAtomValue } from "@effect/atom-react";
 +import { LiveError, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
 +import * as Cause from "effect/Cause";
 +import * as Schema from "effect/Schema";
 +import { useGT } from "gt-react";
-+import { MicIcon, MicOffIcon, PhoneIcon, PhoneOffIcon } from "lucide-react";
-+import { liveStart, liveStatus, liveStop } from "~/state/live";
++import { MicIcon, MicOffIcon, MonitorIcon, PhoneIcon, PhoneOffIcon, SendIcon } from "lucide-react";
++import { liveComputer, liveStart, liveStatus, liveStop } from "~/state/live";
 +import { useAtomCommand } from "~/state/use-atom-command";
 +import { Button } from "../ui/button";
-+
 +import { LiveCallResources, liveTranscriptEvent } from "./liveCallResources";
++import { LiveOptions } from "./LiveOptions";
++import { readPreferences, savePreferences } from "./livePreferences";
++import { setupScreen, waitForIce } from "./liveScreen";
++import { drawInk, remotePreview } from "./livePreview";
 +
 +const isLiveError = Schema.is(LiveError);
++type Engine = "live" | "skydive";
++type Computer = {
++  available: boolean;
++  message: string;
++  windows?: readonly { id: string; label: string }[];
++};
++type Click = {
++  id: string;
++  type: "click" | "double_click";
++  x: number;
++  y: number;
++  width: number;
++  height: number;
++};
 +
 +export function LiveCall({
 +  environmentId,
@@ -171,138 +189,378 @@ index 0000000000..a7bc094ff2
 +  const startRpc = useAtomCommand(liveStart, { reportFailure: false });
 +  const statusRpc = useAtomCommand(liveStatus, { reportFailure: false });
 +  const stopRpc = useAtomCommand(liveStop, { reportFailure: false });
++  const computerRpc = useAtomCommand(liveComputer, { reportFailure: false });
 +  const callRef = useRef<LiveCallResources | null>(null);
 +  const audioRef = useRef<HTMLAudioElement>(null);
-+  const [status, setStatus] = useState<"idle" | "connecting" | "connected" | "error">("idle");
-+  const [error, setError] = useState<string | null>(null);
++  const videoRef = useRef<HTMLVideoElement>(null);
++  const inkRef = useRef<HTMLCanvasElement>(null);
++  const pending = useRef<Click | null>(null);
++  const actionController = useRef<AbortController | null>(null);
++  const [click, setClick] = useState<Click | null>(null);
++  const [acting, setActing] = useState(false);
++  const [computer, setComputer] = useState<Computer | null>(null);
++  const [prefs, setPrefs] = useState(readPreferences);
++  const [engine, setEngine] = useState<Engine>("live");
++  const [status, setStatus] = useState<"idle" | "connecting" | "connected" | "stopping">("idle");
++  const [error, setError] = useState("");
 +  const [playbackBlocked, setPlaybackBlocked] = useState(false);
 +  const [muted, setMuted] = useState(false);
 +  const [transcript, setTranscript] = useState("");
++  const [prompt, setPrompt] = useState("");
++  const windowTarget =
++    prefs.source === "window" ? computer?.windows?.find((w) => w.id === prefs.target) : undefined;
++  const screen = engine === "skydive";
++  const active = status === "connected" || status === "connecting";
 +
-+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- release the microphone and server session on unmount
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- release capture and leases when leaving this thread
 +  useEffect(
 +    () => () => {
-+      if (callRef.current) callRef.current.close();
++      const call = callRef.current;
++      callRef.current = null;
++      call?.close();
 +    },
 +    [],
 +  );
 +
-+  async function start() {
-+    if (callRef.current) return;
-+    const call = new LiveCallResources((sessionId) => {
-+      void stopRpc({ environmentId, input: { sessionId } });
-+    });
-+    callRef.current = call;
-+    setStatus("connecting");
-+    setError(null);
++  async function refresh() {
++    const result = await computerRpc({ environmentId, input: { op: "status" } });
++    setComputer(
++      result._tag === "Success"
++        ? result.value
++        : { available: false, message: gt`Computer access is unavailable on this environment.` },
++    );
++    setPrefs((previous) => ({ ...previous, target: "" }));
++  }
++
++  function clearMedia() {
++    if (audioRef.current) audioRef.current.srcObject = null;
++    if (videoRef.current) videoRef.current.srcObject = null;
++    const ink = inkRef.current;
++    if (ink) drawInk(ink, { type: "annotations.clear" });
++    actionController.current?.abort();
++    actionController.current = null;
++    pending.current = null;
++    setClick(null);
++    setActing(false);
 +    setPlaybackBlocked(false);
 +    setTranscript("");
-+    setMuted(false);
++    setPrompt("");
++  }
++  async function end(call: LiveCallResources | null, message = "") {
++    if (!call || callRef.current !== call) return;
++    call.close();
++    clearMedia();
++    setStatus("stopping");
++    const released = await call.waitForStop();
++    if (callRef.current !== call) return;
++    callRef.current = null;
++    setError(
++      released
++        ? message
++        : gt`The previous session could not be closed. Reconnect before starting another call.`,
++    );
++    setStatus("idle");
++  }
++  function answer(call: LiveCallResources, id: string, success: boolean) {
++    if (call.closed) return;
 +    try {
-+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-+      if (call.closed) {
-+        stream.getTracks().forEach((track) => track.stop());
-+        return;
-+      }
-+      call.stream = stream;
-+      const peer = new RTCPeerConnection();
-+      call.peer = peer;
-+      stream.getTracks().forEach((track) => peer.addTrack(track, stream));
-+      peer.ontrack = (event) => {
-+        if (!call.closed && audioRef.current) {
-+          audioRef.current.srcObject = event.streams[0] ?? new MediaStream([event.track]);
-+          void audioRef.current.play().then(
-+            () => {
-+              if (!call.closed) setPlaybackBlocked(false);
++      call.screen?.result(id, success);
++    } catch {
++      void end(call, gt`Screen connection ended.`);
++    }
++  }
++  async function decide(item: Click, approved: boolean) {
++    const call = callRef.current;
++    if (!call?.sessionId || call.closed || pending.current !== item || actionController.current)
++      return;
++    const controller = new AbortController();
++    actionController.current = controller;
++    setActing(true);
++    let success = false;
++    try {
++      if (approved) {
++        const { type, x, y, width, height } = item;
++        const result = await computerRpc(
++          {
++            environmentId,
++            input: {
++              op: "act",
++              sessionId: call.sessionId,
++              action: JSON.stringify({ type, x, y, width, height }),
 +            },
-+            () => {
-+              if (!call.closed) setPlaybackBlocked(true);
-+            },
-+          );
-+        }
-+      };
-+      peer.onconnectionstatechange = () => {
-+        if (call.closed) return;
-+        if (peer.connectionState === "connected") setStatus("connected");
-+        if (
-+          peer.connectionState === "failed" ||
-+          peer.connectionState === "closed" ||
-+          peer.connectionState === "disconnected"
-+        ) {
-+          call.close();
-+          callRef.current = null;
-+          setStatus("error");
-+        }
-+      };
-+      const channel = peer.createDataChannel("oai-events");
-+      channel.onmessage = (event) => {
-+        if (call.closed || typeof event.data !== "string") return;
-+        try {
-+          const update = liveTranscriptEvent(JSON.parse(event.data));
-+          if (update)
-+            setTranscript((value) =>
-+              (update.replace ? update.text : value + update.text).slice(-2000),
-+            );
-+        } catch {
-+          /* Ignore non-JSON data channel messages. */
-+        }
-+      };
-+      const offer = await peer.createOffer();
-+      await peer.setLocalDescription(offer);
-+      if (call.closed) return;
-+      const sdp = peer.localDescription?.sdp;
-+      if (!sdp) throw new Error("Missing offer");
-+      const result = await startRpc({ environmentId, input: { threadId, offer: sdp } });
-+      if (result._tag === "Failure") {
-+        const cause = Cause.squash(result.cause);
-+        if (isLiveError(cause)) throw cause;
-+        throw new Error("Live call could not start");
-+      }
-+      call.setSession(result.value.sessionId);
-+      if (call.closed) return;
-+      const sessionId = result.value.sessionId;
-+      call.pollStatus(
-+        async (signal) => {
-+          const result = await statusRpc({ environmentId, input: { sessionId } }, { signal });
-+          if (result._tag === "Failure" || signal.aborted || call.closed) return null;
-+          if (
-+            !call.closed &&
-+            "transcript" in result.value &&
-+            typeof result.value.transcript === "string"
-+          )
-+            setTranscript(result.value.transcript.slice(-2000));
-+          return result.value.active;
-+        },
-+        (reason) => {
-+          if (callRef.current !== call) return;
-+          callRef.current = null;
-+          if (audioRef.current) audioRef.current.srcObject = null;
++          },
++          { signal: AbortSignal.any([controller.signal, call.controller.signal]) },
++        );
++        success = result._tag === "Success" && result.value.available;
++        if (!success && !controller.signal.aborted && !call.closed)
 +          setError(
-+            reason === "ended"
-+              ? gt`Live call ended. Start a new call to reconnect.`
-+              : gt`Live call connection was lost. Start a new call to reconnect.`,
++            result._tag === "Success" ? result.value.message : gt`The window action failed.`,
 +          );
-+          setStatus("error");
-+        },
-+      );
-+      await peer.setRemoteDescription({ type: "answer", sdp: result.value.answer });
-+    } catch (cause) {
-+      if (!call.closed) {
-+        call.close();
-+        callRef.current = null;
-+        if (audioRef.current) audioRef.current.srcObject = null;
-+        setError(isLiveError(cause) ? cause.message : null);
-+        setStatus("error");
++      }
++    } finally {
++      if (pending.current === item && !call.closed) {
++        pending.current = null;
++        setClick(null);
++        setActing(false);
++        actionController.current = null;
++        answer(call, item.id, success);
 +      }
 +    }
 +  }
 +
-+  function end() {
-+    if (callRef.current) callRef.current.close();
-+    callRef.current = null;
-+    if (audioRef.current) audioRef.current.srcObject = null;
-+    setStatus("idle");
-+    setMuted(false);
++  async function start(next: Engine) {
++    const previous = callRef.current;
++    if (
++      previous &&
++      (prefs.mode !== "combined" || status !== "connected" || previous.closed || next === engine)
++    )
++      return;
++    const sharing = next === "skydive";
++    const remote = sharing && prefs.source === "window";
++    if (remote && !windowTarget) {
++      setError(gt`Select a computer window in Live settings first.`);
++      return;
++    }
++    const context = previous ? transcript.slice(-2000) : "";
++    const keepMuted = previous ? muted : !prefs.microphone;
++    previous?.close();
++    clearMedia();
++    const call = new LiveCallResources(async (sessionId) => {
++      const result = await stopRpc({ environmentId, input: { sessionId } });
++      return result._tag === "Success";
++    });
++    if (previous) call.closing = previous.waitForStop();
++    callRef.current = call;
++    setEngine(next);
++    setStatus("connecting");
++    setError("");
++    setMuted(keepMuted);
++    const signal = call.controller.signal;
++    const fail = (message?: string) => void end(call, message ?? gt`Live call ended.`);
++    try {
++      // Request display access inside the user's click. No peer is created until stop is acknowledged.
++      const preview = remote ? remotePreview() : null;
++      if (sharing) {
++        const display =
++          preview?.stream ??
++          (await navigator.mediaDevices.getDisplayMedia({
++            video: { frameRate: { ideal: 5, max: 10 } },
++            audio: false,
++          }));
++        if (call.closed) {
++          display.getTracks().forEach((track) => track.stop());
++          return;
++        }
++        call.display = display;
++        const video = videoRef.current;
++        if (video) {
++          const sizeOverlay = () => {
++            const ink = inkRef.current;
++            if (ink && !call.closed) {
++              ink.width = video.videoWidth;
++              ink.height = video.videoHeight;
++            }
++          };
++          video.addEventListener("resize", sizeOverlay, { signal });
++          video.srcObject = display;
++        }
++      }
++      if (previous && !(await call.closing))
++        throw new LiveError({
++          message: gt`Could not stop the previous call. Switching was cancelled.`,
++        });
++      if (call.closed) return;
++      if (!keepMuted) {
++        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
++        if (call.closed) {
++          stream.getTracks().forEach((track) => track.stop());
++          return;
++        }
++        call.stream = stream;
++        for (const track of stream.getAudioTracks()) track.enabled = !keepMuted;
++      }
++      const peer = new RTCPeerConnection();
++      call.peer = peer;
++      if (call.stream)
++        for (const track of call.stream.getTracks()) peer.addTrack(track, call.stream);
++      else call.audioSender = peer.addTransceiver("audio", { direction: "sendrecv" }).sender;
++      const connected = () => {
++        if (!call.closed) {
++          clearTimeout(call.deadline);
++          setStatus("connected");
++        }
++      };
++      peer.ontrack = (event) => {
++        if (!call.closed && event.track?.kind !== "video" && audioRef.current) {
++          audioRef.current.srcObject = event.streams[0] ?? new MediaStream([event.track]);
++          retryPlayback();
++        }
++      };
++      peer.onconnectionstatechange = () => {
++        if (call.closed) return;
++        if (!sharing && peer.connectionState === "connected") connected();
++        if (["failed", "closed", "disconnected"].includes(peer.connectionState))
++          fail(gt`Live connection ended.`);
++      };
++      if (sharing) {
++        const track = call.display?.getVideoTracks()[0];
++        if (!track) throw new Error("Missing screen track");
++        call.screen = setupScreen(peer, track, {
++          onReady: connected,
++          onEnd: fail,
++          onTranscript: (text) => setTranscript((value) => (value + text).slice(-2000)),
++          onClear: () => {
++            const ink = inkRef.current;
++            if (ink) drawInk(ink, { type: "annotations.clear" });
++          },
++          onCancel: (id) => {
++            if (pending.current?.id === id) {
++              actionController.current?.abort();
++              actionController.current = null;
++              pending.current = null;
++              setClick(null);
++              setActing(false);
++            }
++          },
++          onAction: (id, action) => {
++            const ink = inkRef.current;
++            if (action.type === "drawing") {
++              answer(
++                call,
++                id,
++                !!(prefs.drawing && ink && drawInk(ink, { ...action, type: action.native_type })),
++              );
++              return;
++            }
++            if (action.type === "hangup" || action.type === "stop") {
++              answer(call, id, true);
++              void end(call);
++              return;
++            }
++            const { x, y, type } = action;
++            if (
++              preview &&
++              !pending.current &&
++              (type === "click" || type === "double_click") &&
++              typeof x === "number" &&
++              typeof y === "number" &&
++              x >= 0 &&
++              y >= 0 &&
++              x < preview.canvas.width &&
++              y < preview.canvas.height &&
++              videoRef.current?.videoWidth === preview.canvas.width &&
++              videoRef.current.videoHeight === preview.canvas.height
++            ) {
++              const item: Click = {
++                id,
++                type,
++                x,
++                y,
++                width: preview.canvas.width,
++                height: preview.canvas.height,
++              };
++              pending.current = item;
++              setClick(item);
++            } else answer(call, id, false);
++          },
++        });
++      } else {
++        peer.createDataChannel("oai-events").onmessage = (event) => {
++          if (call.closed || typeof event.data !== "string") return;
++          try {
++            const update = liveTranscriptEvent(JSON.parse(event.data));
++            if (update)
++              setTranscript((value) =>
++                (update.replace ? update.text : value + update.text).slice(-2000),
++              );
++          } catch {
++            /* Ignore non-JSON data channel messages. */
++          }
++        };
++      }
++      call.deadline = setTimeout(() => fail(gt`Live connection timed out.`), 60_000);
++      const offer = await peer.createOffer();
++      await peer.setLocalDescription(offer);
++      if (sharing) await waitForIce(peer, AbortSignal.any([signal, AbortSignal.timeout(12000)]));
++      if (call.closed) return;
++      const sdp = peer.localDescription?.sdp;
++      if (!sdp) throw new Error("Missing offer");
++      const starting = startRpc({
++        environmentId,
++        input: {
++          threadId,
++          offer: sdp,
++          ...(sharing
++            ? {
++                engine: "skydive" as const,
++                drawing: prefs.drawing,
++                effort: prefs.effort,
++                ...(windowTarget ? { target: windowTarget.id } : {}),
++              }
++            : {}),
++          ...(context ? { context } : {}),
++        },
++      });
++      call.starting = starting.then(
++        (result) => {
++          if (result._tag === "Success") call.setSession(result.value.sessionId);
++        },
++        () => {},
++      );
++      const result = await starting;
++      if (result._tag === "Failure") throw Cause.squash(result.cause);
++      const { sessionId } = result.value;
++
++      if (call.closed) return;
++      call.pollStatus(
++        async (statusSignal) => {
++          const response = await statusRpc(
++            { environmentId, input: { sessionId } },
++            { signal: statusSignal },
++          );
++          if (response._tag === "Failure" || statusSignal.aborted || call.closed) return null;
++          if (response.value.transcript) setTranscript(response.value.transcript.slice(-2000));
++          return response.value.active;
++        },
++        (reason) =>
++          fail(reason === "ended" ? gt`Live call ended.` : gt`Live call connection was lost.`),
++      );
++      if (preview) {
++        const capture = async () => {
++          if (call.closed) return;
++          if (!pending.current) {
++            const snapshot = await computerRpc(
++              { environmentId, input: { op: "snapshot", sessionId } },
++              { signal },
++            );
++            if (call.closed) return;
++            if (snapshot._tag === "Failure" || !snapshot.value.image)
++              throw new Error("Window unavailable");
++            if (!pending.current)
++              await preview.update(snapshot.value.image, () => !pending.current && !call.closed);
++          }
++          if (!call.closed) {
++            const timer = setTimeout(
++              () => void capture().catch(() => fail(gt`Window capture failed.`)),
++              1000,
++            );
++            signal.onabort = () => clearTimeout(timer);
++          }
++        };
++        await capture();
++      }
++      if (!call.closed)
++        await peer.setRemoteDescription({ type: "answer", sdp: result.value.answer });
++    } catch (cause) {
++      if (!call.closed)
++        fail(
++          isLiveError(cause)
++            ? cause.message
++            : sharing
++              ? gt`Could not start Skydive. Check screen access and H.264 support.`
++              : gt`Live call failed`,
++        );
++    }
 +  }
 +  function retryPlayback() {
 +    const call = callRef.current;
@@ -316,71 +574,500 @@ index 0000000000..a7bc094ff2
 +      },
 +    );
 +  }
-+  function toggleMute() {
++  async function toggleMute() {
++    const call = callRef.current;
++    if (!call || call.closed || call.requestingMic) return;
++    if (!call.stream && call.audioSender) {
++      call.requestingMic = true;
++      let stream: MediaStream | undefined;
++      try {
++        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
++        const track = stream.getAudioTracks()[0];
++        if (!track || call.closed) return;
++        await call.audioSender.replaceTrack(track);
++        if (call.closed) return;
++        call.stream = stream;
++        setMuted(false);
++        setError("");
++      } catch {
++        if (!call.closed) setError(gt`Microphone access failed.`);
++      } finally {
++        call.requestingMic = false;
++        if (stream !== call.stream) stream?.getTracks().forEach((track) => track.stop());
++      }
++      return;
++    }
 +    const next = !muted;
-+    callRef.current?.stream?.getAudioTracks().forEach((track) => {
++    call.stream?.getAudioTracks().forEach((track) => {
 +      track.enabled = !next;
 +    });
 +    setMuted(next);
 +  }
++  function sendText() {
++    if (!prompt.trim() || !callRef.current?.screen) return;
++    try {
++      callRef.current.screen.send(prompt.trim());
++      setPrompt("");
++    } catch {
++      void end(callRef.current, gt`Could not send the instruction.`);
++    }
++  }
++  const ready = status === "connected";
++  const showScreen = screen && active;
++  const showPanel =
++    showScreen || (active && prefs.captions && transcript) || error || playbackBlocked;
 +  return (
 +    <div className="relative flex items-center gap-1">
 +      <audio ref={audioRef} autoPlay />
-+      {status === "idle" || status === "error" ? (
-+        <Button
-+          variant="ghost"
-+          size="icon-sm"
-+          disabled={!allowed}
-+          onClick={() => void start()}
-+          aria-label={gt`Start live call`}
-+          title={gt`Start live call`}
-+        >
-+          <PhoneIcon />
-+        </Button>
++      {status === "idle" ? (
++        <>
++          <LiveOptions
++            value={prefs}
++            onChange={(value) => {
++              setPrefs(value);
++              savePreferences(value);
++              setError("");
++            }}
++            computer={computer}
++            refresh={() => void refresh()}
++            disabled={!allowed}
++          />
++          <Button
++            type="button"
++            variant="ghost"
++            size="icon-sm"
++            disabled={!allowed}
++            onClick={() => void start(prefs.mode === "skydive" ? "skydive" : "live")}
++            aria-label={prefs.mode === "skydive" ? gt`Start Skydive` : gt`Start live call`}
++            title={prefs.mode === "skydive" ? gt`Start Skydive` : gt`Start live call`}
++          >
++            {prefs.mode === "skydive" ? <MonitorIcon /> : <PhoneIcon />}
++          </Button>
++        </>
 +      ) : (
 +        <>
 +          <span role="status" className="text-xs text-muted-foreground">
-+            {status === "connecting" ? gt`Connecting…` : gt`Live`}
++            {status === "stopping"
++              ? gt`Ending…`
++              : ready
++                ? screen
++                  ? gt`Skydive`
++                  : gt`Live`
++                : gt`Connecting…`}
 +          </span>
++          {ready && prefs.mode === "combined" ? (
++            <Button
++              type="button"
++              variant="ghost"
++              size="icon-sm"
++              disabled={acting}
++              onClick={() => void start(screen ? "live" : "skydive")}
++              aria-label={screen ? gt`Return to Live` : gt`Switch to Skydive`}
++              title={screen ? gt`Return to Live` : gt`Switch to Skydive`}
++            >
++              {screen ? <PhoneIcon /> : <MonitorIcon />}
++            </Button>
++          ) : null}
++          {active ? (
++            <Button
++              type="button"
++              variant="ghost"
++              size="icon-sm"
++              disabled={!ready}
++              onClick={() => void toggleMute()}
++              aria-label={muted ? gt`Unmute microphone` : gt`Mute microphone`}
++            >
++              {muted ? <MicOffIcon /> : <MicIcon />}
++            </Button>
++          ) : null}
 +          <Button
++            type="button"
 +            variant="ghost"
 +            size="icon-sm"
-+            onClick={toggleMute}
-+            disabled={status === "connecting"}
-+            aria-label={muted ? gt`Unmute microphone` : gt`Mute microphone`}
++            disabled={!active}
++            onClick={() => void end(callRef.current)}
++            aria-label={gt`End live call`}
 +          >
-+            {muted ? <MicOffIcon /> : <MicIcon />}
-+          </Button>
-+          <Button variant="ghost" size="icon-sm" onClick={end} aria-label={gt`End live call`}>
-+            <PhoneOffIcon />
++            <PhoneOffIcon className="text-destructive" />
 +          </Button>
 +        </>
 +      )}
-+      {playbackBlocked && status !== "idle" && status !== "error" ? (
-+        <Button variant="ghost" size="sm" onClick={retryPlayback}>{gt`Play call audio`}</Button>
-+      ) : null}
-+      {status === "error" ? (
-+        <span role="alert" className="text-xs text-destructive">
-+          {error ?? gt`Live call failed`}
-+        </span>
-+      ) : null}
-+      {transcript && status !== "idle" && status !== "error" ? (
-+        <div
-+          aria-live="polite"
-+          className="absolute right-0 bottom-full z-20 mb-2 max-h-32 w-64 overflow-auto rounded-md bg-popover p-2 text-xs shadow-md"
-+        >
-+          {transcript}
++      <div
++        hidden={!showPanel}
++        className="absolute right-0 bottom-full z-20 mb-2 max-h-[60vh] w-80 max-w-[80vw] space-y-2 overflow-auto rounded-xl border bg-popover p-3 text-sm text-popover-foreground shadow-lg"
++      >
++        {showScreen ? (
++          <div className="flex items-center gap-2 text-xs">
++            <MonitorIcon className="size-4" />
++            <span className="truncate">
++              {windowTarget?.label ?? gt`Screen sharing · View only`}
++            </span>
++          </div>
++        ) : null}
++        <div hidden={!showScreen} className="relative overflow-hidden rounded-md bg-black">
++          <video autoPlay muted playsInline ref={videoRef} className="block w-full" />
++          <canvas ref={inkRef} className="pointer-events-none absolute inset-0 size-full" />
++          {click ? (
++            <span
++              className="absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-red-500/70 shadow"
++              style={{
++                left: (100 * click.x) / click.width + "%",
++                top: (100 * click.y) / click.height + "%",
++              }}
++            />
++          ) : null}
 +        </div>
-+      ) : null}
++        {click ? (
++          <div className="space-y-2">
++            <p>
++              {click.type === "click"
++                ? gt`Click the marked point?`
++                : gt`Double-click the marked point?`}
++            </p>
++            <div className="flex gap-2">
++              <Button
++                type="button"
++                size="sm"
++                variant="outline"
++                disabled={acting}
++                onClick={() => void decide(click, false)}
++              >{gt`Deny`}</Button>
++              <Button
++                type="button"
++                size="sm"
++                disabled={acting}
++                onClick={() => void decide(click, true)}
++              >{gt`Allow once`}</Button>
++            </div>
++          </div>
++        ) : null}
++        {prefs.captions && transcript ? (
++          <p aria-live="polite" className="max-h-24 overflow-auto text-xs wrap-anywhere">
++            {transcript}
++          </p>
++        ) : null}
++        {showScreen && ready ? (
++          <div className="flex items-center gap-1">
++            <input
++              className="min-w-0 flex-1 rounded-md border bg-transparent px-2 py-1.5 text-sm"
++              aria-label={gt`Screen instruction`}
++              placeholder={gt`Ask about the screen…`}
++              value={prompt}
++              maxLength={2000}
++              onChange={(event) => setPrompt(event.currentTarget.value)}
++              onKeyDown={(event) => {
++                event.stopPropagation();
++                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
++                  event.preventDefault();
++                  sendText();
++                }
++              }}
++            />
++            <Button
++              type="button"
++              size="icon-sm"
++              variant="ghost"
++              aria-label={gt`Send instruction`}
++              disabled={!prompt.trim()}
++              onClick={sendText}
++            >
++              <SendIcon />
++            </Button>
++          </div>
++        ) : null}
++        {playbackBlocked && active ? (
++          <Button
++            type="button"
++            variant="ghost"
++            size="sm"
++            onClick={retryPlayback}
++          >{gt`Play call audio`}</Button>
++        ) : null}
++        {error ? (
++          <div role="alert" className="flex items-center gap-1 text-xs text-destructive">
++            <span className="flex-1">{error}</span>
++            <Button
++              type="button"
++              variant="ghost"
++              size="xs"
++              onClick={() => setError("")}
++            >{gt`Dismiss`}</Button>
++          </div>
++        ) : null}
++      </div>
 +    </div>
++  );
++}
+diff --git a/apps/web/src/components/chat/LiveOptions.browser.test.tsx b/apps/web/src/components/chat/LiveOptions.browser.test.tsx
+new file mode 100644
+index 0000000000..36bf3cc656
+--- /dev/null
++++ b/apps/web/src/components/chat/LiveOptions.browser.test.tsx
+@@ -0,0 +1,29 @@
++import { useState } from "react";
++import { expect, it, vi } from "vite-plus/test";
++import { render } from "../../../test/render";
++import { defaultPreferences, LiveOptions } from "./LiveOptions";
++
++it("only checks computer windows when explicitly requested", async () => {
++  const refresh = vi.fn();
++  function TestOptions() {
++    const [value, onChange] = useState(defaultPreferences);
++    return (
++      <LiveOptions
++        value={value}
++        onChange={onChange}
++        computer={null}
++        refresh={refresh}
++        disabled={false}
++      />
++    );
++  }
++  await using screen = await render(<TestOptions />);
++  expect(refresh).not.toHaveBeenCalled();
++  await screen.getByRole("button", { name: "Live settings" }).click();
++  expect(refresh).not.toHaveBeenCalled();
++  await screen.getByRole("combobox", { name: "Screen source" }).click();
++  await screen.getByRole("option", { name: "Window" }).click();
++  expect(refresh).not.toHaveBeenCalled();
++  await screen.getByRole("button", { name: "Refresh" }).click();
++  expect(refresh).toHaveBeenCalledOnce();
++});
+diff --git a/apps/web/src/components/chat/LiveOptions.tsx b/apps/web/src/components/chat/LiveOptions.tsx
+new file mode 100644
+index 0000000000..2d60964300
+--- /dev/null
++++ b/apps/web/src/components/chat/LiveOptions.tsx
+@@ -0,0 +1,223 @@
++import { T, useGT } from "gt-react";
++import { Settings2Icon } from "lucide-react";
++import { Button } from "../ui/button";
++import { Checkbox } from "../ui/checkbox";
++import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
++import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
++import { ComposerControl, ComposerControlIcon } from "./ComposerControl";
++
++export type LivePreferences = {
++  mode: "live" | "skydive" | "combined";
++  captions: boolean;
++  microphone: boolean;
++  drawing: boolean;
++  effort: "low" | "medium" | "high";
++  source: "display" | "window";
++  target: string;
++};
++
++export const defaultPreferences: LivePreferences = {
++  mode: "live",
++  captions: true,
++  microphone: true,
++  drawing: false,
++  effort: "medium",
++  source: "display",
++  target: "",
++};
++
++export function LiveOptions({
++  value,
++  onChange,
++  computer,
++  refresh,
++  disabled,
++}: {
++  value: LivePreferences;
++  onChange: (value: LivePreferences) => void;
++  computer: {
++    available: boolean;
++    message: string;
++    windows?: readonly { id: string; label: string }[];
++  } | null;
++  refresh: () => void;
++  disabled: boolean;
++}) {
++  const gt = useGT();
++  return (
++    <Popover>
++      <PopoverTrigger
++        render={<ComposerControl aria-label={gt`Live settings`} disabled={disabled} />}
++      >
++        <ComposerControlIcon icon={Settings2Icon} />
++      </PopoverTrigger>
++      <PopoverPopup side="top" align="start" width="md">
++        <div className="flex flex-col gap-4 text-sm">
++          <PopoverTitle>
++            <T>Live settings</T>
++          </PopoverTitle>
++          <div className="flex flex-col gap-1.5">
++            <span>
++              <T>Mode</T>
++            </span>
++            <Select
++              value={value.mode}
++              onValueChange={(mode) => {
++                if (mode) onChange({ ...value, mode });
++              }}
++              disabled={disabled}
++            >
++              <SelectTrigger aria-label={gt`Mode`}>
++                <SelectValue>
++                  {
++                    { live: gt`Live`, skydive: gt`Skydive`, combined: gt`Live and Skydive` }[
++                      value.mode
++                    ]
++                  }
++                </SelectValue>
++              </SelectTrigger>
++              <SelectPopup>
++                <SelectItem value="live">
++                  <T>Live</T>
++                </SelectItem>
++                <SelectItem value="skydive">
++                  <T>Skydive</T>
++                </SelectItem>
++                <SelectItem value="combined">
++                  <T>Live and Skydive</T>
++                </SelectItem>
++              </SelectPopup>
++            </Select>
++            {value.mode === "combined" ? (
++              <p className="text-xs text-muted-foreground">
++                <T>
++                  Starts with Live. Switch manually between Live and Skydive. Only one runs at a
++                  time.
++                </T>
++              </p>
++            ) : null}
++          </div>
++          <div className="flex flex-col gap-3">
++            <label className="flex items-center gap-2">
++              <Checkbox
++                checked={value.captions}
++                disabled={disabled}
++                onCheckedChange={(captions) => onChange({ ...value, captions })}
++              />
++              <T>Captions</T>
++            </label>
++            <label className="flex items-center gap-2">
++              <Checkbox
++                checked={value.microphone}
++                disabled={disabled}
++                onCheckedChange={(microphone) => onChange({ ...value, microphone })}
++              />
++              <T>Microphone</T>
++            </label>
++            <label className="flex items-center gap-2">
++              <Checkbox
++                checked={value.drawing}
++                disabled={disabled}
++                onCheckedChange={(drawing) => onChange({ ...value, drawing })}
++              />
++              <T>Drawing</T>
++            </label>
++          </div>
++          <div className="flex flex-col gap-1.5">
++            <span>
++              <T>Effort</T>
++            </span>
++            <Select
++              value={value.effort}
++              onValueChange={(effort) => {
++                if (effort) onChange({ ...value, effort });
++              }}
++              disabled={disabled}
++            >
++              <SelectTrigger aria-label={gt`Effort`}>
++                <SelectValue>
++                  {{ low: gt`Low`, medium: gt`Medium`, high: gt`High` }[value.effort]}
++                </SelectValue>
++              </SelectTrigger>
++              <SelectPopup>
++                <SelectItem value="low">
++                  <T>Low</T>
++                </SelectItem>
++                <SelectItem value="medium">
++                  <T>Medium</T>
++                </SelectItem>
++                <SelectItem value="high">
++                  <T>High</T>
++                </SelectItem>
++              </SelectPopup>
++            </Select>
++          </div>
++          <div className="flex flex-col gap-1.5">
++            <span>
++              <T>Screen source</T>
++            </span>
++            <Select
++              value={value.source}
++              onValueChange={(source) => {
++                if (source) onChange({ ...value, source });
++              }}
++              disabled={disabled}
++            >
++              <SelectTrigger aria-label={gt`Screen source`}>
++                <SelectValue>
++                  {{ display: gt`Display`, window: gt`Window` }[value.source]}
++                </SelectValue>
++              </SelectTrigger>
++              <SelectPopup>
++                <SelectItem value="display">
++                  <T>Display</T>
++                </SelectItem>
++                <SelectItem value="window">
++                  <T>Window</T>
++                </SelectItem>
++              </SelectPopup>
++            </Select>
++          </div>
++          {value.source === "window" ? (
++            <div className="flex flex-col gap-2">
++              <div className="flex items-center justify-between gap-2">
++                <span>
++                  <T>Computer windows</T>
++                </span>
++                <Button variant="outline" size="xs" disabled={disabled} onClick={refresh}>
++                  <T>Refresh</T>
++                </Button>
++              </div>
++              <p className="text-xs text-muted-foreground" role="status">
++                {computer?.message ?? gt`Refresh to check available windows.`}
++              </p>
++              {computer?.available && computer.windows?.length ? (
++                <Select
++                  value={value.target || null}
++                  onValueChange={(target) => {
++                    if (target) onChange({ ...value, target });
++                  }}
++                  disabled={disabled}
++                >
++                  <SelectTrigger aria-label={gt`Window`}>
++                    <SelectValue placeholder={gt`Choose a window`}>
++                      {computer.windows.find((w) => w.id === value.target)?.label ??
++                        gt`Choose a window`}
++                    </SelectValue>
++                  </SelectTrigger>
++                  <SelectPopup>
++                    {computer.windows.map((window) => (
++                      <SelectItem key={window.id} value={window.id}>
++                        {window.label}
++                      </SelectItem>
++                    ))}
++                  </SelectPopup>
++                </Select>
++              ) : null}
++            </div>
++          ) : null}
++        </div>
++      </PopoverPopup>
++    </Popover>
 +  );
 +}
 diff --git a/apps/web/src/components/chat/liveCallResources.test.ts b/apps/web/src/components/chat/liveCallResources.test.ts
 new file mode 100644
-index 0000000000..c07f7225f0
+index 0000000000..a8eab6e7c5
 --- /dev/null
 +++ b/apps/web/src/components/chat/liveCallResources.test.ts
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,152 @@
 +import { describe, expect, it, vi } from "vite-plus/test";
 +import { LiveCallResources, liveTranscriptEvent } from "./liveCallResources";
 +
@@ -488,24 +1175,86 @@ index 0000000000..c07f7225f0
 +    });
 +  });
 +});
++
++it("closes both media sources immediately and waits for broker confirmation", async () => {
++  let release!: (ok: boolean) => void;
++  const call = new LiveCallResources(
++    () =>
++      new Promise<boolean>((done) => {
++        release = done;
++      }),
++  );
++  const close = vi.fn();
++  const stop = vi.fn();
++  call.display = { getTracks: () => [{ stop }] } as unknown as MediaStream;
++  call.peer = { close } as unknown as RTCPeerConnection;
++  call.setSession("screen");
++  call.close();
++  const next = vi.fn();
++  const switching = call.closing.then((ok) => {
++    if (ok) next();
++  });
++  await Promise.resolve();
++  expect(close).toHaveBeenCalledOnce();
++  expect(stop).toHaveBeenCalledOnce();
++  expect(next).not.toHaveBeenCalled();
++  release(false);
++  await switching;
++  expect(next).not.toHaveBeenCalled();
++});
++
++it("keeps shutdown pending until a late session is released", async () => {
++  let started!: () => void;
++  const stop = vi.fn(async () => true);
++  const call = new LiveCallResources(stop);
++  call.starting = new Promise<void>((resolve) => {
++    started = resolve;
++  }).then(() => call.setSession("late"));
++  call.close();
++  const done = vi.fn();
++  const ending = call.waitForStop().then(done);
++  await Promise.resolve();
++  expect(done).not.toHaveBeenCalled();
++  started();
++  await ending;
++  expect(stop).toHaveBeenCalledWith("late");
++  expect(done).toHaveBeenCalledWith(true);
++});
 diff --git a/apps/web/src/components/chat/liveCallResources.ts b/apps/web/src/components/chat/liveCallResources.ts
 new file mode 100644
-index 0000000000..91f1b5814b
+index 0000000000..d6c5ac938a
 --- /dev/null
 +++ b/apps/web/src/components/chat/liveCallResources.ts
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,130 @@
 +export class LiveCallResources {
 +  closed = false;
 +  peer: RTCPeerConnection | null = null;
 +  stream: MediaStream | null = null;
-+  private sessionId: string | null = null;
++  readonly controller = new AbortController();
++  screen: {
++    close(): void;
++    send(text: string): void;
++    result(id: string, ok: boolean): void;
++  } | null = null;
++  display: MediaStream | null = null;
++  deadline: ReturnType<typeof setTimeout> | undefined;
++  audioSender?: RTCRtpSender;
++  requestingMic = false;
++  starting: Promise<void> = Promise.resolve();
++  closing: Promise<boolean> = Promise.resolve(true);
++  sessionId: string | null = null;
 +  private timer: ReturnType<typeof setTimeout> | null = null;
 +  private statusController: AbortController | null = null;
 +
-+  constructor(private readonly stop: (id: string) => void) {}
++  constructor(private readonly stop: (id: string) => void | Promise<boolean>) {}
++
++  async waitForStop() {
++    await this.starting;
++    return this.closing;
++  }
 +
 +  setSession(id: string) {
-+    if (this.closed) this.stop(id);
++    if (this.closed) this.release(id);
 +    else this.sessionId = id;
 +  }
 +
@@ -547,14 +1296,25 @@ index 0000000000..91f1b5814b
 +    this.timer = setTimeout(() => void poll(), 5000);
 +  }
 +
++  private release(id: string) {
++    this.closing = Promise.resolve(this.stop(id)).then(
++      (result) => result !== false,
++      () => false,
++    );
++  }
++
 +  close() {
 +    if (this.closed) return;
 +    this.closed = true;
 +    if (this.timer !== null) clearTimeout(this.timer);
 +    this.statusController?.abort();
++    clearTimeout(this.deadline);
++    this.controller.abort();
++    this.screen?.close();
++    this.display?.getTracks().forEach((track) => track.stop());
 +    this.stream?.getTracks().forEach((track) => track.stop());
 +    this.peer?.close();
-+    if (this.sessionId) this.stop(this.sessionId);
++    if (this.sessionId) this.release(this.sessionId);
 +  }
 +}
 +
@@ -596,12 +1356,841 @@ index 0000000000..91f1b5814b
 +    return { text: event.turn.transcript, replace: true };
 +  return null;
 +}
+diff --git a/apps/web/src/components/chat/livePreferences.ts b/apps/web/src/components/chat/livePreferences.ts
+new file mode 100644
+index 0000000000..65edef4ec7
+--- /dev/null
++++ b/apps/web/src/components/chat/livePreferences.ts
+@@ -0,0 +1,35 @@
++import { defaultPreferences, type LivePreferences } from "./LiveOptions";
++
++const key = "t3.live.assistant.v1";
++
++export function readPreferences(): LivePreferences {
++  try {
++    const stored = JSON.parse(
++      localStorage.getItem(key) ?? "null",
++    ) as Partial<LivePreferences> | null;
++    if (!stored) return defaultPreferences;
++    const { mode, captions, microphone, drawing, effort, source } = stored;
++    if (
++      (mode === "combined" || mode === "live" || mode === "skydive") &&
++      typeof captions === "boolean" &&
++      typeof microphone === "boolean" &&
++      typeof drawing === "boolean" &&
++      (effort === "medium" || effort === "low" || effort === "high") &&
++      (source === "window" || source === "display")
++    ) {
++      return { mode, captions, microphone, drawing, effort, source, target: "" };
++    }
++  } catch {
++    // Storage can be disabled in private windows.
++  }
++  return defaultPreferences;
++}
++
++export function savePreferences(value: LivePreferences) {
++  try {
++    // Never restore a window ID or permission after a reload.
++    localStorage.setItem(key, JSON.stringify({ ...value, target: "" }));
++  } catch {
++    // Preferences are still usable for this view.
++  }
++}
+diff --git a/apps/web/src/components/chat/livePreview.test.ts b/apps/web/src/components/chat/livePreview.test.ts
+new file mode 100644
+index 0000000000..98eaa07aed
+--- /dev/null
++++ b/apps/web/src/components/chat/livePreview.test.ts
+@@ -0,0 +1,90 @@
++import { afterEach, expect, it, vi } from "vitest";
++import { drawInk, remotePreview } from "./livePreview";
++
++afterEach(() => vi.unstubAllGlobals());
++
++function fixture() {
++  const context = {
++    clearRect: vi.fn(),
++    drawImage: vi.fn(),
++    save: vi.fn(),
++    restore: vi.fn(),
++    beginPath: vi.fn(),
++    moveTo: vi.fn(),
++    lineTo: vi.fn(),
++    stroke: vi.fn(),
++    fillText: vi.fn(),
++    globalCompositeOperation: "source-over",
++  };
++  const stream = {} as MediaStream;
++  const canvas = {
++    width: 640,
++    height: 480,
++    getContext: () => context,
++    captureStream: vi.fn(() => stream),
++  };
++  return { canvas, context, stream, element: canvas as unknown as HTMLCanvasElement };
++}
++
++it("captures a blank canvas and updates it to the PNG dimensions", async () => {
++  const { canvas, context, stream } = fixture();
++  let image: FakeImage;
++  class FakeImage {
++    naturalWidth = 320;
++    naturalHeight = 200;
++    onload: (() => void) | null = null;
++    onerror: (() => void) | null = null;
++    set src(_value: string) {
++      image = this;
++    }
++  }
++  vi.stubGlobal("document", { createElement: () => canvas });
++  vi.stubGlobal("Image", FakeImage);
++  const preview = remotePreview();
++  expect(preview.stream).toBe(stream);
++  expect(canvas.captureStream).toHaveBeenCalledWith(2);
++  const update = preview.update("data:image/png;base64,abc");
++  image!.onload!();
++  await update;
++  expect([canvas.width, canvas.height]).toEqual([320, 200]);
++  expect(context.drawImage).toHaveBeenCalledWith(image!, 0, 0);
++  const paused = preview.update("data:image/png;base64,abc", () => false);
++  image!.onload!();
++  await paused;
++  expect(context.drawImage).toHaveBeenCalledOnce();
++  await expect(preview.update("https://example.com/a.png")).rejects.toThrow();
++  const invalid = preview.update("data:image/png;base64,bad");
++  image!.onerror!();
++  await expect(invalid).rejects.toThrow();
++});
++
++it("draws relative pen strokes, labels and erases; rejects invalid actions before painting", () => {
++  const { element, context } = fixture();
++  expect(drawInk(element, { type: "computer.ink", points: ["10,20", "+5,-3"] })).toBe(true);
++  expect(context.moveTo).toHaveBeenCalledWith(10, 20);
++  expect(context.lineTo).toHaveBeenCalledWith(15, 17);
++  expect(drawInk(element, { type: "computer.ink", points: ["+2,+1"] })).toBe(true);
++  expect(context.moveTo).toHaveBeenLastCalledWith(17, 18);
++  const count = context.stroke.mock.calls.length;
++  expect(drawInk(element, { type: "computer.ink", tool: "pen2", points: ["+1,+1"] })).toBe(false);
++  expect(drawInk(element, { type: "computer.ink", points: ["1,2", "bad"] })).toBe(false);
++  expect(context.stroke).toHaveBeenCalledTimes(count);
++  expect(
++    drawInk(element, { type: "computer.ink", tool: "text1", points: [[4, 5]], text: "Hello" }),
++  ).toBe(true);
++  expect(context.fillText).toHaveBeenCalledWith("Hello", 4, 5, 640);
++  expect(
++    drawInk(element, {
++      type: "eraser",
++      points: [
++        [1, 2],
++        [3, 4],
++      ],
++    }),
++  ).toBe(true);
++  expect(context.globalCompositeOperation).toBe("destination-out");
++  expect(drawInk(element, { type: "annotations.clear" })).toBe(true);
++  expect(context.clearRect).toHaveBeenCalledWith(0, 0, 640, 480);
++  expect(drawInk(element, { type: "pen", points: ["+1,+1"] })).toBe(false);
++  expect(drawInk(element, { type: "computer.click", x: 2, y: 3 })).toBe(false);
++});
+diff --git a/apps/web/src/components/chat/livePreview.ts b/apps/web/src/components/chat/livePreview.ts
+new file mode 100644
+index 0000000000..3f560f446e
+--- /dev/null
++++ b/apps/web/src/components/chat/livePreview.ts
+@@ -0,0 +1,173 @@
++type Point = [number, number];
++
++const positions = new WeakMap<HTMLCanvasElement, Map<string, Point>>();
++const colors: Record<string, string> = {
++  primary: "#40bfff",
++  secondary: "#f2a633",
++  red: "#ff4040",
++  green: "#33d973",
++  blue: "#4094ff",
++  yellow: "#ffd926",
++  orange: "#ff8c26",
++  purple: "#b859ff",
++  pink: "#ff6bb8",
++  magenta: "#f24dd9",
++  white: "#ffffff",
++  black: "#14141a",
++  gray: "#a6adb8",
++  grey: "#a6adb8",
++  cyan: "#26e0f2",
++};
++
++export function remotePreview(): {
++  stream: MediaStream;
++  canvas: HTMLCanvasElement;
++  update: (image: string, canPaint?: () => boolean) => Promise<void>;
++} {
++  const canvas = document.createElement("canvas");
++  const context = canvas.getContext("2d");
++  if (!context) throw new Error("Canvas is unavailable");
++  const stream = canvas.captureStream(2);
++  return {
++    stream,
++    canvas,
++    update: (image, canPaint = () => true) =>
++      new Promise<void>((resolve, reject) => {
++        if (!image.startsWith("data:image/png;base64,")) {
++          reject(new Error("Expected a PNG data URL"));
++          return;
++        }
++        const decoded = new Image();
++        decoded.onload = () => {
++          if (
++            !decoded.naturalWidth ||
++            !decoded.naturalHeight ||
++            decoded.naturalWidth > 8192 ||
++            decoded.naturalHeight > 8192
++          ) {
++            reject(new Error("Invalid preview dimensions"));
++            return;
++          }
++          if (!canPaint()) return resolve();
++          canvas.width = decoded.naturalWidth;
++          canvas.height = decoded.naturalHeight;
++          context.drawImage(decoded, 0, 0);
++          resolve();
++        };
++        decoded.onerror = () => reject(new Error("Invalid preview image"));
++        decoded.src = image;
++      }),
++  };
++}
++
++function coordinate(value: unknown, previous?: number): number | undefined {
++  let relative = false;
++  if (value && typeof value === "object" && !Array.isArray(value)) {
++    const object = value as Record<string, unknown>;
++    if (object.relative !== undefined) {
++      relative = true;
++      value = object.relative;
++    } else value = object.absolute;
++  } else if (typeof value === "string") relative = /^[+-]/.test(value.trim());
++  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return;
++  const number = Number(value);
++  if (!Number.isFinite(number) || (relative && previous === undefined)) return;
++  const result = number + (relative ? previous! : 0);
++  return Math.abs(result) <= 1_000_000 ? result : undefined;
++}
++
++function point(value: unknown, previous?: Point): Point | undefined {
++  let x: unknown;
++  let y: unknown;
++  if (typeof value === "string") {
++    const parts = value.split(",");
++    if (parts.length !== 2) return;
++    [x, y] = parts;
++  } else if (Array.isArray(value) && value.length === 2) [x, y] = value;
++  else if (value && typeof value === "object") ({ x, y } = value as Record<string, unknown>);
++  else return;
++  const px = coordinate(x, previous?.[0]);
++  const py = coordinate(y, previous?.[1]);
++  return px === undefined || py === undefined ? undefined : [px, py];
++}
++
++export function drawInk(canvas: HTMLCanvasElement, action: Record<string, unknown>): boolean {
++  if (typeof action.type !== "string") return false;
++  const kind = action.type.split(".").pop();
++  const context = canvas.getContext("2d");
++  if (!context) return false;
++  if (kind === "clear") {
++    context.clearRect(0, 0, canvas.width, canvas.height);
++    positions.delete(canvas);
++    return true;
++  }
++  const tool = kind === "ink" ? (action.tool ?? "pen") : kind;
++  if (typeof tool !== "string" || !/^(pen[2-7]?|eraser|text1|label|text)$/.test(tool)) return false;
++  if (
++    tool === "text" &&
++    !["annotation.text", "annotations.text", "drawing.text"].includes(action.type)
++  )
++    return false;
++  const label = tool === "text1" || tool === "label" || tool === "text";
++  const size = action.size === undefined ? (label ? 26 : 5) : action.size;
++  if (
++    typeof size !== "number" ||
++    !Number.isFinite(size) ||
++    size <= 0 ||
++    size > 2 * Math.max(canvas.width, canvas.height)
++  )
++    return false;
++  const last = positions.get(canvas)?.get(tool);
++  let path: Point[] = [];
++  if (Array.isArray(action.points)) {
++    if (!action.points.length || action.points.length > 4096) return false;
++    let previous = last;
++    for (const item of action.points) {
++      const next = point(item, previous);
++      if (!next) return false;
++      path.push(next);
++      previous = next;
++    }
++  } else if (label) {
++    const anchor = point(action.at ?? action.origin ?? action);
++    if (!anchor) return false;
++    path = [anchor];
++  } else return false;
++  const text = action.text ?? action.label ?? action.title ?? action.label_text;
++  if (
++    label &&
++    (typeof text !== "string" || !text.trim() || text.length > 4096 || text.includes("\0"))
++  )
++    return false;
++  const colorName =
++    typeof action.color === "string" ? action.color.trim().toLowerCase() : "primary";
++  const color =
++    colors[colorName] ?? (/^#[0-9a-f]{6}([0-9a-f]{2})?$/.test(colorName) ? colorName : colors.cyan);
++  context.save();
++  context.strokeStyle = color!;
++  context.fillStyle = color!;
++  context.lineWidth = size;
++  context.lineCap = "round";
++  context.lineJoin = "round";
++  if (label) {
++    context.font = `bold ${Math.min(size, canvas.width / 2, canvas.height / 2)}px sans-serif`;
++    context.textBaseline = "top";
++    context.fillText(
++      text as string,
++      Math.max(0, Math.min(path[0]![0], canvas.width)),
++      Math.max(0, Math.min(path[0]![1], canvas.height)),
++      canvas.width,
++    );
++  } else {
++    if (tool === "eraser") context.globalCompositeOperation = "destination-out";
++    context.beginPath();
++    context.moveTo(...path[0]!);
++    for (const p of path.slice(1)) context.lineTo(...p);
++    if (path.length === 1) context.lineTo(...path[0]!);
++    context.stroke();
++  }
++  context.restore();
++  if (!positions.has(canvas)) positions.set(canvas, new Map());
++  positions.get(canvas)!.set(tool, path[path.length - 1]!);
++  return true;
++}
+diff --git a/apps/web/src/components/chat/liveScreen.test.ts b/apps/web/src/components/chat/liveScreen.test.ts
+new file mode 100644
+index 0000000000..0a5f11148d
+--- /dev/null
++++ b/apps/web/src/components/chat/liveScreen.test.ts
+@@ -0,0 +1,111 @@
++import { expect, it, vi } from "vitest";
++import { setupScreen, waitForIce } from "./liveScreen";
++
++function fixture() {
++  class Channel {
++    readyState = "open";
++    onmessage: ((event: { data: string }) => void) | null = null;
++    onclose: (() => void) | null = null;
++    onerror: (() => void) | null = null;
++    sent: Record<string, unknown>[] = [];
++    send(data: string) {
++      this.sent.push(JSON.parse(data));
++    }
++    close = vi.fn();
++    receive(value: unknown) {
++      this.onmessage?.({ data: typeof value === "string" ? value : JSON.stringify(value) });
++    }
++  }
++  class Peer extends EventTarget {
++    connectionState = "new";
++    iceGatheringState = "new";
++    channel = new Channel();
++    setCodecPreferences = vi.fn();
++    addTransceiver = vi.fn(() => ({ setCodecPreferences: this.setCodecPreferences }));
++    createDataChannel = vi.fn(() => this.channel);
++  }
++  class Track extends EventTarget {
++    kind = "video";
++    readyState = "live";
++  }
++  vi.stubGlobal("RTCRtpSender", {
++    getCapabilities: () => ({
++      codecs: [{ mimeType: "video/H264" }, { mimeType: "video/rtx" }, { mimeType: "video/VP8" }],
++    }),
++  });
++  const peer = new Peer();
++  const track = new Track();
++  const hooks = {
++    onReady: vi.fn(),
++    onEnd: vi.fn(),
++    onAction: vi.fn(),
++    onCancel: vi.fn(),
++    onTranscript: vi.fn(),
++    onClear: vi.fn(),
++  };
++  const screen = setupScreen(
++    peer as unknown as RTCPeerConnection,
++    track as unknown as MediaStreamTrack,
++    hooks,
++  );
++  return { peer, track, hooks, screen };
++}
++
++it("negotiates H264 and preserves ordered results through cancellation", () => {
++  const { peer, hooks, screen } = fixture();
++  expect(peer.createDataChannel).toHaveBeenCalledWith("", {
++    negotiated: true,
++    id: 0,
++    ordered: true,
++  });
++  expect(peer.setCodecPreferences).toHaveBeenCalledWith([
++    { mimeType: "video/H264" },
++    { mimeType: "video/rtx" },
++  ]);
++  peer.channel.receive({ type: "session.created" });
++  screen.send("hello");
++  expect(peer.channel.sent[0]).toMatchObject({ type: "input.text.append", text: "hello" });
++  peer.channel.receive({
++    type: "computer.commands",
++    updates: [
++      { op: "ready", id: "a", command: { type: "click" } },
++      { op: "ready", id: "b", command: { type: "text", text: "x" } },
++    ],
++  });
++  expect(hooks.onAction).toHaveBeenCalledTimes(2);
++  screen.result("b", true);
++  expect(peer.channel.sent).toHaveLength(1);
++  peer.channel.receive({ type: "computer.commands", updates: [{ op: "cancelled", id: "a" }] });
++  expect(hooks.onCancel).toHaveBeenCalledWith("a");
++  expect(peer.channel.sent[1]).toMatchObject({
++    type: "computer.command.results",
++    results: [{ command_id: "b", status: "succeeded" }],
++  });
++  screen.close();
++  expect(peer.channel.close).toHaveBeenCalledOnce();
++});
++
++it("ends on invalid messages and track loss, with cleanup and no duplicate end", () => {
++  const { peer, track, hooks, screen } = fixture();
++  peer.channel.receive("{");
++  expect(hooks.onEnd).toHaveBeenCalledOnce();
++  track.dispatchEvent(new Event("ended"));
++  screen.close();
++  expect(hooks.onEnd).toHaveBeenCalledOnce();
++  expect(peer.channel.close).toHaveBeenCalledOnce();
++  expect(() => screen.send("hi")).toThrow();
++});
++
++it("waits for ICE completion or abort and removes listeners", async () => {
++  const peer = new EventTarget() as RTCPeerConnection;
++  Object.assign(peer, { iceGatheringState: "gathering", connectionState: "new" });
++  const signal = new AbortController();
++  const waiting = waitForIce(peer, signal.signal);
++  Object.assign(peer, { iceGatheringState: "complete" });
++  peer.dispatchEvent(new Event("icegatheringstatechange"));
++  await expect(waiting).resolves.toBeUndefined();
++  Object.assign(peer, { iceGatheringState: "gathering" });
++  const cancelled = waitForIce(peer, signal.signal);
++  signal.abort();
++  await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
++});
+diff --git a/apps/web/src/components/chat/liveScreen.ts b/apps/web/src/components/chat/liveScreen.ts
+new file mode 100644
+index 0000000000..78de99f3b0
+--- /dev/null
++++ b/apps/web/src/components/chat/liveScreen.ts
+@@ -0,0 +1,149 @@
++import { createSkydiveTranslator, type SkydiveFrame } from "./liveSkydive";
++
++type ScreenHooks = {
++  onReady: () => void;
++  onEnd: (message?: string) => void;
++  onAction: (id: string, action: Record<string, unknown>) => void;
++  onCancel: (id: string) => void;
++  onTranscript: (text: string) => void;
++  onClear: () => void;
++};
++
++export function setupScreen(peer: RTCPeerConnection, track: MediaStreamTrack, hooks: ScreenHooks) {
++  if (track.kind !== "video" || track.readyState === "ended")
++    throw new Error("An active screen video track is required");
++  const codecs =
++    RTCRtpSender.getCapabilities("video")?.codecs.filter((codec) =>
++      ["video/h264", "video/rtx"].includes(codec.mimeType.toLowerCase()),
++    ) ?? [];
++  if (!codecs.some((codec) => codec.mimeType.toLowerCase() === "video/h264"))
++    throw new Error("H.264 is unavailable");
++  const transceiver = peer.addTransceiver(track, { direction: "sendonly" });
++  transceiver.setCodecPreferences(codecs);
++  const channel = peer.createDataChannel("", { negotiated: true, id: 0, ordered: true });
++  const translator = createSkydiveTranslator();
++  const started = performance.now();
++  let closed = false;
++  const close = () => {
++    if (closed) return;
++    closed = true;
++    track.removeEventListener("ended", ended);
++    peer.removeEventListener("connectionstatechange", connectionChanged);
++    channel.onmessage = null;
++    channel.onclose = null;
++    channel.onerror = null;
++    channel.close();
++  };
++  const end = (message?: string) => {
++    if (closed) return;
++    close();
++    hooks.onEnd(message);
++  };
++  const ended = () => end("Screen sharing has ended");
++  const connectionChanged = () => {
++    if (["failed", "disconnected", "closed"].includes(peer.connectionState))
++      end("Screen connection ended");
++  };
++  const sendFrames = (frames: SkydiveFrame[]) => {
++    if (frames.length && (closed || channel.readyState !== "open"))
++      throw new Error("Screen data channel is not open");
++    for (const frame of frames) channel.send(JSON.stringify(frame));
++  };
++  const sendEvent = (event: SkydiveFrame) => {
++    if (closed) throw new Error("Screen session is closed");
++    const translated = translator.fromClient(event);
++    const error = translated.downstream.find((item) => item.type === "translator.error");
++    if (error) throw new Error(String(error.message));
++    sendFrames(translated.upstream);
++  };
++  track.addEventListener("ended", ended, { once: true });
++  peer.addEventListener("connectionstatechange", connectionChanged);
++  channel.onclose = () => end("Screen data channel closed");
++  channel.onerror = () => end("Screen data channel failed");
++  channel.onmessage = (event) => {
++    if (closed) return;
++    try {
++      const frame: unknown = typeof event.data === "string" ? JSON.parse(event.data) : null;
++      if (!frame || typeof frame !== "object" || Array.isArray(frame))
++        throw new Error("Invalid realtime message");
++      for (const item of translator.fromProvider(frame as SkydiveFrame)) {
++        if (closed) break;
++        if (item.type === "session.created") hooks.onReady();
++        else if (item.type === "session.closed")
++          end(typeof item.message === "string" ? item.message : undefined);
++        else if (item.type === "error" || item.type === "translator.error") {
++          const native = item.native as SkydiveFrame | undefined;
++          end(
++            typeof item.message === "string"
++              ? item.message
++              : typeof native?.message === "string"
++                ? native.message
++                : "Screen session error",
++          );
++        } else if (
++          item.type === "computer.call" &&
++          typeof item.call_id === "string" &&
++          item.action &&
++          typeof item.action === "object" &&
++          !Array.isArray(item.action)
++        ) {
++          hooks.onAction(item.call_id, item.action as Record<string, unknown>);
++        } else if (item.type === "computer.cancelled" && typeof item.call_id === "string") {
++          hooks.onCancel(item.call_id);
++          if (!closed) sendEvent({ type: "computer.flush" });
++        } else if (item.type === "drawing.clear") hooks.onClear();
++        else if (item.type === "native.event") {
++          const native = item.native as SkydiveFrame | undefined;
++          if (
++            native?.type === "output_transcript.added" &&
++            native.item &&
++            typeof native.item === "object" &&
++            typeof (native.item as SkydiveFrame).text === "string"
++          )
++            hooks.onTranscript((native.item as SkydiveFrame).text as string);
++        }
++      }
++    } catch (error) {
++      end(error instanceof Error ? error.message : "Invalid realtime message");
++    }
++  };
++  return {
++    send: (text: string) => sendEvent({ type: "input.text", text }),
++    result: (id: string, success: boolean) =>
++      sendEvent({
++        type: "computer.result",
++        command_id: id,
++        status: success ? "succeeded" : "failed",
++        timestamp: Math.max(0, Math.round((performance.now() - started) * 1000)),
++      }),
++    close,
++  };
++}
++
++export function waitForIce(peer: RTCPeerConnection, signal: AbortSignal): Promise<void> {
++  return new Promise((resolve, reject) => {
++    const cleanup = () => {
++      peer.removeEventListener("icegatheringstatechange", check);
++      peer.removeEventListener("connectionstatechange", check);
++      signal.removeEventListener("abort", abort);
++    };
++    const abort = () => {
++      cleanup();
++      reject(new DOMException("Connection cancelled", "AbortError"));
++    };
++    const check = () => {
++      if (signal.aborted) return abort();
++      if (peer.connectionState === "closed" || peer.connectionState === "failed") {
++        cleanup();
++        reject(new Error("Screen connection ended"));
++      } else if (peer.iceGatheringState === "complete") {
++        cleanup();
++        resolve();
++      }
++    };
++    peer.addEventListener("icegatheringstatechange", check);
++    peer.addEventListener("connectionstatechange", check);
++    signal.addEventListener("abort", abort, { once: true });
++    check();
++  });
++}
+diff --git a/apps/web/src/components/chat/liveSkydive.ts b/apps/web/src/components/chat/liveSkydive.ts
+new file mode 100644
+index 0000000000..47210c36d2
+--- /dev/null
++++ b/apps/web/src/components/chat/liveSkydive.ts
+@@ -0,0 +1,235 @@
++/** A transport-free translator for the undocumented Skydive data channel.
++ *
++ * const t = createSkydiveTranslator();
++ * t.fromProvider({type: 'session.created', session: {id: 's'}});
++ * const {upstream} = t.fromClient({type: 'input.text', text: 'Hello'});
++ * // Send JSON.stringify(upstream[0]) on the ordered negotiated channel 0.
++ * // For each computer.call, display or handle its action and report the result:
++ * t.fromClient({type:'computer.result', command_id:'c', status:'succeeded', timestamp:123});
++ *
++ * Timestamps are integer microseconds on the caller's monotonic session clock.
++ * The caller owns transport, rendering, consent, action handling, and timestamps.
++ * `computer.call` resembles a Responses computer_call but is not a Responses item:
++ * Skydive has no verified response ID, screenshot result, or completion semantics.
++ */
++export type SkydiveFrame = Record<string, unknown>;
++export type SkydiveClientResult = { upstream: SkydiveFrame[]; downstream: SkydiveFrame[] };
++
++type Pending = { id: string; result?: SkydiveFrame; modifiers?: string[]; cancelled?: boolean };
++const obj = (value: unknown): value is SkydiveFrame =>
++  value !== null && typeof value === "object" && !Array.isArray(value);
++const string = (value: unknown): value is string => typeof value === "string" && value.length > 0;
++const drawings = new Set([
++  "ink",
++  "annotations.clear",
++  "box",
++  "fill",
++  "rect",
++  "line",
++  "platter",
++  "circle",
++  "arc",
++  "polyline",
++  "label",
++  "canvas",
++  "canvas.list",
++  "angle",
++]);
++const actions = new Set([
++  "move",
++  "click",
++  "double_click",
++  "drag",
++  "scroll",
++  "press",
++  "hold",
++  "hotkey",
++  "text",
++  "release",
++  "sleep",
++  "wait",
++  "stop",
++  "hangup",
++  "inspect",
++]);
++
++export function createSkydiveTranslator() {
++  let state: "connecting" | "ready" | "closed" = "connecting";
++  let sequence = 0;
++  const prefix =
++    globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`;
++  const id = () => `evt_${prefix}_${++sequence}`;
++  const seen = new Set<string>();
++  const pending: Pending[] = [];
++  const byId = new Map<string, Pending>();
++  const error = (message: string): SkydiveFrame => ({ type: "translator.error", message });
++
++  function flush(): SkydiveFrame[] {
++    const results: SkydiveFrame[] = [];
++    let modifiers: string[] = [];
++    while (pending.length && (pending[0].result || pending[0].cancelled)) {
++      const item = pending.shift()!;
++      byId.delete(item.id);
++      if (item.result) {
++        results.push(item.result);
++        modifiers = item.modifiers ?? [];
++      }
++    }
++    return results.length
++      ? [{ type: "computer.command.results", event_id: id(), results, held_modifiers: modifiers }]
++      : [];
++  }
++
++  function fromProvider(frame: SkydiveFrame): SkydiveFrame[] {
++    if (!obj(frame) || !string(frame.type)) return [error("Invalid provider event")];
++    const native = frame;
++    if (frame.type === "session.created") {
++      if (state !== "connecting") return [error("Unexpected session.created")];
++      state = "ready";
++      return [{ type: "session.created", session: frame.session, native }];
++    }
++    if (frame.type === "session.closed") {
++      state = "closed";
++      pending.length = 0;
++      byId.clear();
++      return [{ type: "session.closed", reason: frame.reason, message: frame.message, native }];
++    }
++    if (frame.type === "computer.commands") {
++      if (state !== "ready") return [error("Commands received outside an active session")];
++      if (!Array.isArray(frame.updates)) return [error("Invalid computer.commands updates")];
++      const out: SkydiveFrame[] = [];
++      for (const update of frame.updates) {
++        if (!obj(update)) {
++          out.push(error("Invalid command update"));
++          continue;
++        }
++        const commandId = string(update.command_id) ? update.command_id : update.id;
++        if (!string(commandId)) {
++          out.push(error("Command update missing ID"));
++          continue;
++        }
++        if (update.op === "cancelled") {
++          const item = byId.get(commandId);
++          if (item) {
++            item.result = undefined;
++            item.cancelled = true;
++          }
++          if (!item) seen.add(commandId);
++          out.push({
++            type: "computer.cancelled",
++            call_id: commandId,
++            batch_seq: frame.batch_seq,
++            native: update,
++          });
++          continue;
++        }
++        if (update.op !== "ready") {
++          if (update.op !== "begin" && update.op !== "delta")
++            out.push({ type: "native.event", native: update });
++          continue;
++        }
++        if (seen.has(commandId)) continue;
++        if (!obj(update.command) || !string(update.command.type)) {
++          out.push(error(`Invalid ready command ${commandId}`));
++          continue;
++        }
++        seen.add(commandId);
++        const item: Pending = { id: commandId };
++        pending.push(item);
++        byId.set(commandId, item);
++        const command = update.command;
++        const kind = (command.type as string).replace(/^computer\./, "");
++        const action = {
++          ...command,
++          type: drawings.has(kind) ? "drawing" : actions.has(kind) ? kind : "unknown",
++          native_type: command.type,
++        };
++        out.push({
++          type: "computer.call",
++          call_id: commandId,
++          batch_seq: frame.batch_seq,
++          action,
++          native: command,
++        });
++      }
++      return out;
++    }
++    if (frame.type === "input.accepted")
++      return [
++        {
++          type: "input.accepted",
++          client_event_id: frame.client_event_id,
++          submission_id: frame.submission_id,
++          native,
++        },
++      ];
++    if (frame.type === "annotations.clear") return [{ type: "drawing.clear", native }];
++    if (frame.type === "error") return [{ type: "error", native }];
++    if (
++      [
++        "computer.label.updated",
++        "computer.safety.started",
++        "computer.safety.finished",
++        "computer.inspect.started",
++      ].includes(frame.type)
++    )
++      return [{ type: frame.type, native }];
++    return [{ type: "native.event", native }];
++  }
++
++  function fromClient(event: SkydiveFrame): SkydiveClientResult {
++    const upstream: SkydiveFrame[] = [];
++    const downstream: SkydiveFrame[] = [];
++    if (!obj(event) || !string(event.type))
++      return { upstream, downstream: [error("Invalid client event")] };
++    if (state !== "ready") return { upstream, downstream: [error("Session is not ready")] };
++    if (event.type === "input.text") {
++      if (
++        typeof event.text !== "string" ||
++        !event.text.length ||
++        (event.event_id !== undefined && !string(event.event_id)) ||
++        (event.submission_id !== undefined && !string(event.submission_id))
++      )
++        downstream.push(error("Invalid text input"));
++      else
++        upstream.push({
++          type: "input.text.append",
++          event_id: event.event_id ?? id(),
++          submission_id: event.submission_id ?? id(),
++          source: "typed",
++          text: event.text,
++        });
++    } else if (event.type === "computer.result") {
++      const item = string(event.command_id) ? byId.get(event.command_id) : undefined;
++      if (
++        !item ||
++        item.result ||
++        item.cancelled ||
++        (event.status !== "succeeded" && event.status !== "failed") ||
++        !Number.isSafeInteger(event.timestamp) ||
++        (event.timestamp as number) < 0 ||
++        (event.code !== undefined && !string(event.code)) ||
++        (event.held_modifiers !== undefined &&
++          (!Array.isArray(event.held_modifiers) || !event.held_modifiers.every(string)))
++      )
++        downstream.push(error("Invalid or duplicate command result"));
++      else {
++        item.modifiers = event.held_modifiers as string[] | undefined;
++        item.result = {
++          command_id: item.id,
++          status: event.status,
++          timestamp: event.timestamp,
++          ...(event.status === "failed" ? { code: event.code ?? "execution_failed" } : {}),
++        };
++        upstream.push(...flush());
++      }
++    } else if (event.type === "computer.flush") upstream.push(...flush());
++    else if (event.type === "annotations.clear")
++      upstream.push({ type: "annotations.clear", event_id: id() });
++    else if (event.type === "native.send" && obj(event.frame) && string(event.frame.type))
++      upstream.push(event.frame);
++    else downstream.push(error("Unsupported client event"));
++    return { upstream, downstream };
++  }
++  return { fromProvider, fromClient };
++}
 diff --git a/apps/web/src/state/live.ts b/apps/web/src/state/live.ts
 new file mode 100644
-index 0000000000..902b5e1047
+index 0000000000..90d532cff9
 --- /dev/null
 +++ b/apps/web/src/state/live.ts
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,22 @@
 +import { WS_METHODS } from "@t3tools/contracts";
 +import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
 +import { connectionAtomRuntime } from "../connection/runtime";
@@ -613,6 +2202,11 @@ index 0000000000..902b5e1047
 +export const liveStop = createEnvironmentRpcCommand(connectionAtomRuntime, {
 +  label: "environment-data:live:stop",
 +  tag: WS_METHODS.liveStop,
++});
++
++export const liveComputer = createEnvironmentRpcCommand(connectionAtomRuntime, {
++  label: "environment-data:live:computer",
++  tag: WS_METHODS.liveComputer,
 +});
 +
 +export const liveStatus = createEnvironmentRpcCommand(connectionAtomRuntime, {
