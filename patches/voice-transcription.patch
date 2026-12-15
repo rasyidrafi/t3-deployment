@@ -634,7 +634,7 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
      inlineSetup: true,
      persistentDraft: questionAttachmentTarget
        ? questionVoicePersistentDraft
-@@ -2367,17 +2369,17 @@
+@@ -2367,18 +2369,19 @@
      // The chord is heard on the main window, so a pop-out's composer takes it only with focus.
      ...(backgroundThread || view !== window ? { targetRef: composerFormRef } : {}),
    });
@@ -655,9 +655,19 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
 -    speechInput.draftHadText &&
 +    floatDictationMeter &&
      (speechInput.state.phase === "recording" || speechInput.state.phase === "transcribing");
++  const previewReplacesEditor = dictationLevelFloats && !speechInput.draftHadText;
    // The stack holds this form and the cards a parent renders above it, so the meter clears them all.
    const [dictationPillHost, setDictationPillHost] = useState<HTMLElement | null>(null);
-@@ -4751,9 +4753,14 @@
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- finds the composer stack a parent renders, in the DOM
+@@ -4736,6 +4739,7 @@
+                 className={cn(
+                   "relative transition-opacity duration-150",
+                   composerSendHeld && "opacity-65",
++                  previewReplacesEditor && "grid grid-cols-1",
+                 )}
+               >
+                 {previewFile ? (
+@@ -4751,15 +4755,25 @@
                      // Reaches past the editor's inset to the footer's, so the row lines up with attach and send.
                      className="pointer-events-none absolute inset-y-0 -inset-x-1 z-10 flex items-center sm:-inset-x-2"
                    >
@@ -674,12 +684,26 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
                      />
                    </div>
                  ) : null}
-@@ -4857,6 +4864,9 @@
+                 {/* The draft keeps its place and height under the level row; only its text hides.
+                     Opacity, not visibility: a hidden editor hands a thread switch's focus to Attach. */}
+-                <div className={cn(dictationCoversDraft && "opacity-0")}>
++                <div
++                  className={cn(
++                    dictationCoversDraft && "opacity-0",
++                    previewReplacesEditor && "pointer-events-none col-start-1 row-start-1 opacity-0",
++                  )}
++                >
+                   <ComposerContextActionsContext value={composerContextActions}>
+                     <ComposerPromptEditor
+                       draftKey={composerDraftTargetKey}
+@@ -4857,6 +4871,11 @@
                      />
                    </ComposerContextActionsContext>
                  </div>
 +                {dictationLevelFloats ? (
-+                  <ComposerDictationPreview ownerKey={dictationOwnerKey} />
++                  <div className={cn(previewReplacesEditor && "col-start-1 row-start-1 min-w-0")}>
++                    <ComposerDictationPreview ownerKey={dictationOwnerKey} />
++                  </div>
 +                ) : null}
                  {showMobilePendingAnswerActions ? (
                    <div
