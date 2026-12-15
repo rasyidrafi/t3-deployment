@@ -616,10 +616,9 @@ index 3682670..52849bd 100644
        }),
      );
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 40a4e25..8141d39 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
-@@ -183,6 +183,7 @@ import {
+@@ -183,6 +183,7 @@
  import {
    ComposerDictationLevel,
    ComposerDictationLevelPill,
@@ -627,7 +626,7 @@ index 40a4e25..8141d39 100644
    ComposerSpeechControls,
    ComposerSpeechNotice,
  } from "./ComposerSpeechButton";
-@@ -2252,6 +2253,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2252,6 +2253,7 @@
      label: activeThread?.title ?? null,
      presented: !hiddenThread,
      readsActivity: false,
@@ -635,7 +634,30 @@ index 40a4e25..8141d39 100644
      inlineSetup: true,
      persistentDraft: questionAttachmentTarget
        ? questionVoicePersistentDraft
-@@ -4751,9 +4753,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2367,17 +2369,17 @@
+     // The chord is heard on the main window, so a pop-out's composer takes it only with focus.
+     ...(backgroundThread || view !== window ? { targetRef: composerFormRef } : {}),
+   });
+-  // The level row stands in for an empty draft from the first sound until the transcript lands, so
+-  // stopping never flashes the placeholder. A draft that already had text stays readable, and its
+-  // level floats above the composer instead.
++  // Keep the meter above the composer while live text arrives, even on an empty draft.
++  const floatDictationMeter =
++    speechInput.draftHadText || settings.speechTranscriptionMode === "live";
+   const dictationCoversDraft =
+-    !speechInput.draftHadText &&
++    !floatDictationMeter &&
+     (speechInput.state.phase === "recording" ||
+       speechInput.state.phase === "transcribing" ||
+       speechInput.state.phase === "post-processing");
+   const dictationOwnerKey = questionAttachmentTarget ?? composerDraftTargetKey;
+   const dictationLevelFloats =
+-    speechInput.draftHadText &&
++    floatDictationMeter &&
+     (speechInput.state.phase === "recording" || speechInput.state.phase === "transcribing");
+   // The stack holds this form and the cards a parent renders above it, so the meter clears them all.
+   const [dictationPillHost, setDictationPillHost] = useState<HTMLElement | null>(null);
+@@ -4751,9 +4753,14 @@
                      // Reaches past the editor's inset to the footer's, so the row lines up with attach and send.
                      className="pointer-events-none absolute inset-y-0 -inset-x-1 z-10 flex items-center sm:-inset-x-2"
                    >
@@ -652,7 +674,7 @@ index 40a4e25..8141d39 100644
                      />
                    </div>
                  ) : null}
-@@ -4857,6 +4864,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -4857,6 +4864,9 @@
                      />
                    </ComposerContextActionsContext>
                  </div>
