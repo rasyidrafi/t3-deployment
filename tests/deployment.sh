@@ -32,7 +32,7 @@ git -C origin tag v1.1.0-rc.1
 git clone --quiet --no-tags origin t3code
 
 previous=original
-for patch in relay unlimited clerk-migration pwa-titlebar voice-transcription openai-voice tailwind-scan; do
+for patch in relay unlimited clerk-migration pwa-titlebar voice-transcription openai-voice thread-live tailwind-scan; do
   cat > "patches/$patch.patch" <<PATCH
 --- a/infra/relay/src/worker.ts
 +++ b/infra/relay/src/worker.ts
