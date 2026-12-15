@@ -32,7 +32,7 @@ trap cleanup EXIT
 tree="$staging/source"
 mkdir "$tree"
 git -C "$source_dir" archive "$revision" | tar -x -C "$tree"
-for patch in patches/relay.patch patches/unlimited.patch patches/clerk-migration.patch patches/pwa-titlebar.patch patches/live-voice-server.patch patches/live-voice-web.patch; do
+for patch in patches/relay.patch patches/unlimited.patch patches/clerk-migration.patch patches/pwa-titlebar.patch; do
   echo "Checking $patch"
   GIT_CEILING_DIRECTORIES="$staging" git -C "$tree" apply --whitespace=error < "$patch"
 done
@@ -54,9 +54,7 @@ const [, , tree, revision, tag] = process.argv;
 // Never advertise an untagged checkout as the stable CLI release in package.json.
 const manifest = JSON.parse(readFileSync(tree + "/apps/web/package.json", "utf8"));
 const version = tag || `${manifest.version}-source.g${revision.slice(0, 12)}`;
-// Keep version numeric for the upstream runtime installer. Release identifies the patched build.
-const release = revision === "64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff" ? "0.1.16b" : undefined;
-writeFileSync(tree + "/.t3-source.json", JSON.stringify({ revision, version, release }) + "\n");
+writeFileSync(tree + "/.t3-source.json", JSON.stringify({ revision, version }) + "\n");
 console.log("T3 Code", version, revision);
 JS
 

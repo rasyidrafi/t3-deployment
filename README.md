@@ -44,7 +44,7 @@ If a patch conflicts, the submodule stays on its prior revision. Fix the affecte
 
 `RELAY_UNLIMITED_TUNNELS=true` skips the default T3 Connect cap. An explicit per-account database override still takes precedence. The relay returns `maxTunnelsOverride: -1` for unlimited accounts, so the web app hides the capacity meter. Cloudflare service quotas still apply.
 
-The build archives the clean submodule and applies [relay infrastructure](patches/relay.patch), [unlimited tunnels](patches/unlimited.patch), [Clerk migration](patches/clerk-migration.patch), [PWA title bar](patches/pwa-titlebar.patch), [Live server](patches/live-voice-server.patch) and [Live web](patches/live-voice-web.patch) in that order. [self-host](self-host) supplies the Alchemy entry point and identity adapter. The stack keeps the existing Hyperdrive and Alchemy resource names, places the Worker in `aws:ap-south-1` and requires neither PlanetScale nor Axiom. Workers Logs are disabled. The mobile telemetry route returns 204 without forwarding or storing submissions. Public OAuth information pages are under [site](site).
+The build archives the clean submodule and applies [relay infrastructure](patches/relay.patch), [unlimited tunnels](patches/unlimited.patch), [Clerk migration](patches/clerk-migration.patch) and [PWA title bar](patches/pwa-titlebar.patch) in that order. [self-host](self-host) supplies the Alchemy entry point and identity adapter. The stack keeps the existing Hyperdrive and Alchemy resource names, places the Worker in `aws:ap-south-1` and requires neither PlanetScale nor Axiom. Workers Logs are disabled. The mobile telemetry route returns 204 without forwarding or storing submissions. Public OAuth information pages are under [site](site).
 
 ### Relay CPU and request isolation
 
@@ -107,49 +107,3 @@ docker compose up -d --no-deps --no-build web
 ```
 
 For a relay rollback, review database compatibility, select the previous pin and deploy the compatible Worker. Check `scripts/deploy-relay --dry-run --no-input` after preparing that pin. A web rollback leaves the Worker and database unchanged. Restore a database dump in isolation first, account for newer writes and follow [upstream account deletion recovery](t3code/docs/operations/02_connect-setup.md#account-deletion-webhook) before replacing live data.
-
-## Live voice on a linked machine
-
-### Installing 0.1.16b
-
-The hosted web app and the linked machine both need the Live patches. The private [0.1.16b release](https://github.com/rasyidrafi/t3-deployment/releases/tag/v0.1.16b) includes the server, matching client assets, checksum and installer. The upstream runtime version remains 0.1.16 for compatibility with the official installer and dotfiles. Check the separate `release` field in `/version.json` to identify this build. The official CLI updater downloads upstream builds only.
-
-On a linked Linux host with Node.js 26, an existing T3 0.1.16 user service on 127.0.0.1:3773 and GitHub CLI access to this repository, run the following from a terminal outside T3. Finish any active work first. Installing restarts that machine’s T3 service.
-
-```sh
-mkdir -p ~/.local/share/t3-deployment/downloads/0.1.16b
-cd ~/.local/share/t3-deployment/downloads/0.1.16b
-gh release download v0.1.16b --repo rasyidrafi/t3-deployment --clobber
-bash install-live-release
-curl -fsS http://127.0.0.1:3773/version.json
-```
-
-Use `bash install-live-release --stage` to verify and extract first without restarting. Activation reuses the installed platform dependencies and the existing my-opencode environment loader when present. It rolls back the systemd override on startup failure. To return to the previous service after a successful first installation, remove `~/.config/systemd/user/t3code.service.d/zz-live-release.conf`, then run `systemctl --user daemon-reload && systemctl --user restart t3code.service`.
-
-### Configuring calls
-
-Open **Settings → Voice → Live Assistant** with **All projects** selected. Pick a single environment or **All environments** in the page header. Preferences apply in this browser. **Call with** chooses the machine handling the gateway and optional computer window. The default follows the thread. A different calling machine forwards coding requests to the original thread and receives the answer over the existing T3 connections.
-
-**Provider connection** lists the machines that will receive a save. Offline, unsupported and unauthorized machines are skipped. Use a compatible gateway with Live V3 or Skydive signaling. For RawRoute, choose a workspace key with an enabled Codex OAuth account and no spend cap.
-
-- **Environment variables** reads the server’s `T3_LIVE_BASE_URL` and `T3_LIVE_API_KEY` together. If neither is defined it uses `RAWROUTE_BASE_URL` and `RAWROUTE_API_KEY`. Saving this mode clears custom credentials.
-- **Custom** accepts an HTTPS API base including its path, usually `/v1`, or local HTTP. Enter a key for the listed machines or select one machine to use a T3 secret provider. Leave the replacement blank to keep each saved key at its existing URL. Never put credentials in Vite variables.
-- **Test saved connection** checks the gateway’s `realtime/capabilities` endpoint without opening a call. It cannot verify account entitlement or live media.
-
-Use the phone in a saved thread or press **Ctrl+Alt+V** (**⌘⌥V** on Mac) to start or end a call. Rebind **Composer: Toggle Live Call** under **Settings → Keybindings**. Dictation stays on its separate shortcut.
-
-**Auto** sends coding tasks immediately and asks before window clicks. **Ask** also confirms tasks. **Full access** automatically sends tasks and permits supported clicks in the selected window. **View only** prevents both. The thread retains its own execution permissions. Browser media permissions and window selection are separate. Preferences take effect on the next call.
-
-| Mode | What happens |
-|---|---|
-| Live | Talk to GPT Live. Coding requests enter the selected thread’s normal queue, with its existing provider and permissions. Ending the call stops audio and feedback. Submitted tasks remain in the thread. |
-| Skydive (experimental) | Share a screen over H.264 WebRTC, speak or type an instruction, and optionally show ink on the preview. Display capture uses this browser’s screen and is view-only. |
-| Live and Skydive | Start with Live. Use the monitor and phone buttons to switch. The previous peer closes and its control socket must acknowledge closure before the next peer starts. A switch can pass up to 2,000 characters of the latest caption as context. There is a brief interruption. |
-
-Each call uses one media peer and one server control socket to RawRoute. The existing T3 connection carries RPCs. The microphone can be disabled before connecting and enabled during a call. Screen capture requires browser permission. The Skydive protocol adapter is derived from the RawRoute Rosetta fork at `a81a4c2` (`src/realtime/skydive.ts`).
-
-### Optional computer window
-
-To make windows available on a trusted linked host, install CUA Driver on the server PATH, start its daemon in the desktop session and set `T3_LIVE_COMPUTER=1` for the T3 server. This grants clients with both environment maintenance and orchestration operate permissions access to the window list and, during Skydive, window captures and targeted input. Leave it unset on hosts where those clients should not have desktop access.
-
-Select **Window** in settings. Choose a window when starting or switching to Skydive. The client requests at most one snapshot per second over the existing T3 connection, then encodes those frames into the same Skydive video track. In Ask or Auto, check the marked point before choosing **Allow once** or **Deny**. Only single and double clicks are supported. The driver rechecks the window identity and image size, but content can still change before a click. Check the result before retrying an unverified action. End the call to release capture.

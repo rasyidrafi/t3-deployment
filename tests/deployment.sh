@@ -32,7 +32,7 @@ git -C origin tag v1.1.0-rc.1
 git clone --quiet --no-tags origin t3code
 
 previous=original
-for patch in relay unlimited clerk-migration pwa-titlebar live-voice-server live-voice-web; do
+for patch in relay unlimited clerk-migration pwa-titlebar; do
   cat > "patches/$patch.patch" <<PATCH
 --- a/infra/relay/src/worker.ts
 +++ b/infra/relay/src/worker.ts
@@ -51,7 +51,7 @@ scripts/sync-upstream
 scripts/prepare-upstream
 [[ $(git -C t3code describe --tags --exact-match) == v1.0.10 ]]
 node -e 'require("node:assert/strict").equal(require("./.upstream/.t3-source.json").version, "1.0.10")'
-[[ $(cat .upstream/infra/relay/src/worker.ts) == live-voice-web ]]
+[[ $(cat .upstream/infra/relay/src/worker.ts) == pwa-titlebar ]]
 [[ -z $(git -C t3code status --porcelain) ]]
 cp .upstream/.t3-source.json before
 reject scripts/sync-upstream main

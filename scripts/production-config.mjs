@@ -115,7 +115,7 @@ if (process.argv[2] === "--preflight") {
   };
   const version = await (await get(`${hosted.origin}/version.json`)).json();
   requireSetting(
-    version.revision === source.revision && version.version === source.version && version.release === source.release,
+    version.revision === source.revision && version.version === source.version,
     "Public web version differs from the prepared revision.",
   );
   // Auth settings are embedded at build time. A rebuild of the same Git commit can still be stale.
@@ -128,5 +128,5 @@ if (process.argv[2] === "--preflight") {
   await get(new URL(entry, hosted));
   const health = await (await get(`${client.T3CODE_RELAY_URL}/health`)).json();
   requireSetting(health.service === "relay" && health.ok, "Relay database check failed.");
-  console.log(`Serving T3 Code ${version.release ?? version.version} (${version.revision}) with a healthy relay.`);
+  console.log(`Serving T3 Code ${version.version} (${version.revision}) with a healthy relay.`);
 }
