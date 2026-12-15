@@ -1,0 +1,1166 @@
+--- a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
++++ b/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
+@@ -617,5 +617,7 @@
+     </SettingsScopeProvider>,
+   );
+-  await userEvent.click(screen.getByRole("button", { name: "Advanced", exact: true }));
++  await expect
++    .element(screen.getByRole("heading", { name: "Microphone", exact: true }))
++    .toBeVisible();
+   const list = screen.getByRole("list", { name: "Microphones, preferred first" });
+   await expect.poll(saved).toEqual(["Blue Yeti", "System default", "AirPods Pro"]);
+--- a/apps/web/src/components/settings/OpenAiVoiceModels.tsx
++++ b/apps/web/src/components/settings/OpenAiVoiceModels.tsx
+@@ -15,5 +15,7 @@
+ const validId = Schema.is(OpenAiVoiceModelId);
+ 
+-function displayNameOf(model: OpenAiVoiceModel): string {
++type Model = Pick<OpenAiVoiceModel, "id" | "name">;
++
++function displayNameOf(model: Model): string {
+   const name = model.name ?? "";
+   return name.trim() ? name : model.id;
+@@ -31,8 +33,17 @@
+   const { afterRecording, live } = useOpenAiVoiceModels(environmentId);
+   const selected = mode === "live" ? live : afterRecording;
++  return (
++    <VoiceModelSummary
++      selected={selected}
++      title={gt({ context: "speech-to-text model setting" })`Model`}
++    />
++  );
++}
++
++export function VoiceModelSummary({ selected, title }: { selected: Model; title: string }) {
+   const display = displayNameOf(selected);
+   return (
+     <SettingsRow
+-      title={gt({ context: "speech-to-text model setting" })`Model`}
++      title={title}
+       description={
+         <span aria-live="polite">
+@@ -50,31 +61,65 @@
+ }
+ 
+-type Draft = { previousId?: string; model: OpenAiVoiceModel };
++type Draft = {
++  previousId?: string;
++  model: Model & Partial<Pick<OpenAiVoiceModel, "live" | "afterRecording">>;
++};
+ 
+ export function OpenAiVoiceModelsSection({ environmentId }: { environmentId: EnvironmentId }) {
++  const choices = useOpenAiVoiceModels(environmentId);
++  return <VoiceModelEditor kind="transcription" {...choices} />;
++}
++
++type EditorProps =
++  | ({ kind: "transcription" } & ReturnType<typeof useOpenAiVoiceModels>)
++  | {
++      kind: "calls";
++      models: readonly Model[];
++      selected: Model;
++      fixedCount: number;
++      disabled: boolean;
++      anchor: boolean;
++      select: (id: string) => void;
++      save: (model: Model, previousId?: string) => Promise<boolean>;
++      remove: (id: string) => void;
++    };
++
++export function VoiceModelEditor(props: EditorProps) {
+   const gt = useGT();
+   const setting = useSearchableSetting();
+-  const { models, afterRecording, live, select, save, remove } =
+-    useOpenAiVoiceModels(environmentId);
++  const { models, remove } = props;
++  const calls = props.kind === "calls";
++  const disabled = calls && props.disabled;
+   const [search, setSearch] = useState("");
+   const [draft, setDraft] = useState<Draft | null>(null);
+   const needle = search.trim().toLowerCase();
+-  const matching = models.filter((m) =>
+-    [m.id, m.name].some((value) => value?.toLowerCase().includes(needle)),
+-  );
+-  const groups = [
+-    {
+-      mode: "after-recording",
+-      label: gt`After recording`,
+-      selected: afterRecording,
+-      items: matching.filter((m) => m.afterRecording),
+-    },
+-    {
+-      mode: "live",
+-      label: gt({ context: "transcription while recording" })`Live`,
+-      selected: live,
+-      items: matching.filter((m) => m.live),
+-    },
+-  ] as const;
++  const matches = (m: Model) =>
++    [m.id, m.name].some((value) => value?.toLowerCase().includes(needle));
++  const groups = calls
++    ? [
++        {
++          mode: "calls",
++          label: null,
++          selected: props.selected,
++          items: models.filter(matches),
++          select: props.select,
++        },
++      ]
++    : [
++        {
++          mode: "after-recording",
++          label: gt`After recording`,
++          selected: props.afterRecording,
++          items: props.models.filter((m) => m.afterRecording && matches(m)),
++          select: (id: string) => props.select("after-recording", id),
++        },
++        {
++          mode: "live",
++          label: gt({ context: "transcription while recording" })`Live`,
++          selected: props.live,
++          items: props.models.filter((m) => m.live && matches(m)),
++          select: (id: string) => props.select("live", id),
++        },
++      ];
+   const id = draft?.model.id.trim() ?? "";
+   const error = !draft
+@@ -84,5 +129,5 @@
+       : id !== draft.previousId && models.some((m) => m.id === id)
+         ? gt`This model ID is already in use.`
+-        : !draft.model.afterRecording && !draft.model.live
++        : !calls && !draft.model.afterRecording && !draft.model.live
+           ? gt`Choose at least one supported mode.`
+           : null;
+@@ -92,7 +137,11 @@
+   return (
+     <SettingsRow
+-      {...setting("speech-models")}
++      {...(calls ? (props.anchor ? setting("voice-live-models") : {}) : setting("speech-models"))}
+       title={gt`Models`}
+-      description={gt`Choose a model for each mode. Custom models must support the selected endpoint’s transcription API.`}
++      description={
++        calls
++          ? gt`Custom models must support the Realtime API and function calling.`
++          : gt`Choose a model for each mode. Custom models must support the selected endpoint’s transcription API.`
++      }
+     >
+       <div className="mt-3 flex flex-wrap gap-2">
+@@ -109,5 +158,10 @@
+             size="sm"
+             variant="outline"
+-            onClick={() => setDraft({ model: { id: "", afterRecording: true, live: false } })}
++            disabled={disabled}
++            onClick={() =>
++              setDraft({
++                model: calls ? { id: "" } : { id: "", afterRecording: true, live: false },
++              })
++            }
+           >
+             <PlusIcon />
+@@ -119,17 +173,21 @@
+         <form
+           className="mt-2 grid gap-3 rounded-md border border-border p-3"
+-          onSubmit={(e) => {
++          onSubmit={async (e) => {
+             e.preventDefault();
+-            if (!id || error) return;
++            if (!id || error || disabled) return;
+             const name = draft.model.name?.trim();
+-            save(
+-              {
+-                id,
+-                ...(name ? { name } : {}),
+-                live: draft.model.live,
+-                afterRecording: draft.model.afterRecording,
+-              },
+-              draft.previousId,
+-            );
++            const model = { id, ...(name ? { name } : {}) };
++            if (calls) {
++              if (!(await props.save(model, draft.previousId))) return;
++            } else {
++              props.save(
++                {
++                  ...model,
++                  live: !!draft.model.live,
++                  afterRecording: !!draft.model.afterRecording,
++                },
++                draft.previousId,
++              );
++            }
+             setDraft(null);
+             setSearch("");
+@@ -150,4 +208,5 @@
+             <T>Display name (optional)</T>
+             <Input
++              maxLength={calls ? 160 : undefined}
+               value={draft.model.name ?? ""}
+               placeholder={id}
+@@ -155,20 +214,22 @@
+             />
+           </label>
+-          <fieldset className="flex flex-wrap gap-4 text-sm">
+-            <legend className="mb-1 text-muted-foreground">
+-              <T>Supported modes</T>
+-            </legend>
+-            <label className="flex items-center gap-2">
+-              <Checkbox
+-                checked={draft.model.afterRecording}
+-                onCheckedChange={(afterRecording) => update({ afterRecording })}
+-              />
+-              {groups[0].label}
+-            </label>
+-            <label className="flex items-center gap-2">
+-              <Checkbox checked={draft.model.live} onCheckedChange={(live) => update({ live })} />
+-              {groups[1].label}
+-            </label>
+-          </fieldset>
++          {!calls && (
++            <fieldset className="flex flex-wrap gap-4 text-sm">
++              <legend className="mb-1 text-muted-foreground">
++                <T>Supported modes</T>
++              </legend>
++              <label className="flex items-center gap-2">
++                <Checkbox
++                  checked={draft.model.afterRecording}
++                  onCheckedChange={(afterRecording) => update({ afterRecording })}
++                />
++                {gt`After recording`}
++              </label>
++              <label className="flex items-center gap-2">
++                <Checkbox checked={draft.model.live} onCheckedChange={(live) => update({ live })} />
++                {gt({ context: "transcription while recording" })`Live`}
++              </label>
++            </fieldset>
++          )}
+           {error && (
+             <p role="alert" className="text-xs text-destructive">
+@@ -180,5 +241,5 @@
+               <T>Cancel</T>
+             </Button>
+-            <Button type="submit" size="sm" disabled={!id || !!error}>
++            <Button type="submit" size="sm" disabled={disabled || !id || !!error}>
+               {draft.previousId ? gt`Save` : gt`Add model`}
+             </Button>
+@@ -186,5 +247,5 @@
+         </form>
+       )}
+-      {!matching.length && (
++      {!groups.some((group) => group.items.length) && (
+         <p className="mt-2 text-sm text-muted-foreground">
+           <T>No models match.</T>
+@@ -194,9 +255,13 @@
+         !group.items.length ? null : (
+           <section key={group.mode} className="mt-4">
+-            <h4 className="mb-1 text-xs font-medium text-muted-foreground">{group.label}</h4>
++            {group.label && (
++              <h4 className="mb-1 text-xs font-medium text-muted-foreground">{group.label}</h4>
++            )}
+             <div className="divide-y rounded-md border border-border">
+               {group.items.map((model) => {
+                 const selected = group.selected.id === model.id;
+-                const custom = models.indexOf(model) >= 2;
++                const custom =
++                  models.findIndex((item) => item.id === model.id) >=
++                  (calls ? props.fixedCount : 2);
+                 return (
+                   <div key={model.id} className="flex flex-wrap items-center gap-2 p-2">
+@@ -210,6 +275,6 @@
+                       size="sm"
+                       variant="outline"
+-                      disabled={selected}
+-                      onClick={() => select(group.mode, model.id)}
++                      disabled={disabled || selected}
++                      onClick={() => group.select(model.id)}
+                     >
+                       {selected ? (
+@@ -227,5 +292,5 @@
+                           size="icon-micro"
+                           variant="ghost-muted"
+-                          disabled={!!draft}
++                          disabled={disabled || !!draft}
+                           aria-label={gt`Edit ${{ name: model.id }}`}
+                           onClick={() => setDraft({ previousId: model.id, model })}
+@@ -236,5 +301,5 @@
+                           size="icon-micro"
+                           variant="ghost-muted"
+-                          disabled={!!draft}
++                          disabled={disabled || !!draft}
+                           aria-label={gt`Remove ${{ name: model.id }}`}
+                           onClick={() => remove(model.id)}
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -124,5 +124,5 @@
+   "/settings/labs": msg("Labs"),
+   "/settings/about": msg("About"),
+-  "/settings/voice": msg("Voice"),
++  "/settings/voice": msg("Voice & Calls"),
+   "/settings/archived": msg("Archive"),
+ };
+@@ -670,4 +670,16 @@
+   },
+   {
++    id: "voice-live-calls",
++    title: msg("Live Calls with"),
++    to: "/settings/voice",
++    searchTerms: [msg("OpenAI Realtime cloud environment machine base URL API key")],
++  },
++  {
++    id: "voice-live-models",
++    title: msg("Live Calls models"),
++    to: "/settings/voice",
++    searchTerms: [msg("custom GPT Realtime Codex model ID")],
++  },
++  {
+     id: "voice-transcription-destination",
+     title: msg("Transcribe with"),
+@@ -691,5 +703,5 @@
+     title: msg("Microphone"),
+     to: "/settings/voice",
+-    searchTerms: [msg("mic input audio device order priority preferred")],
++    searchTerms: [msg("mic input audio device order priority preferred transcription live calls")],
+   },
+   {
+@@ -784,5 +796,7 @@
+     title: msg("Test microphone"),
+     to: "/settings/voice",
+-    searchTerms: [msg("test mic audio playback loopback record input level")],
++    searchTerms: [
++      msg("test mic audio playback loopback record input level transcription live calls"),
++    ],
+   },
+   {
+--- a/apps/web/src/components/settings/VoiceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
+@@ -1,2 +1,3 @@
++import { LiveCallsSettingsSection } from "./LiveCallsSettingsSection";
+ import { ReadAloudSettingsSection } from "./ReadAloudSettingsSection";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+@@ -1501,7 +1502,4 @@
+   const afterRecordingLabel = gt`After recording`;
+   const advancedTargetIds = [
+-    "voice-input",
+-    "voice-microphone",
+-    "microphone-test",
+     "dictation-shortcut-mode",
+     "speech-silence-filtering",
+@@ -1519,4 +1517,9 @@
+     <SettingsPageContainer
+       searchTargetFallbacks={{
++        "voice-live-models": (settingsScope?.environments ?? environments).some(
++          (machine) => machine.serverConfig?.settings.liveCalls?.enabled,
++        )
++          ? undefined
++          : "voice-live-calls",
+         "speech-language":
+           model || destination.cloudProvider || destination.device
+@@ -1539,4 +1542,5 @@
+       }}
+     >
++      <LiveCallsSettingsSection />
+       <SettingsSection id="voice-transcription" title={gt`Transcription`}>
+         <SettingsRow
+@@ -1850,72 +1854,36 @@
+         />
+         <AdvancedSettings targetIds={advancedTargetIds} keepsState>
+-          <AdvancedGroup id="voice-input" title={gt`Microphone`}>
+-            <SettingsRow
+-              {...setting("voice-microphone")}
+-              title={gt`Microphone`}
+-              description={gt`Voice input uses the first connected microphone in this list.`}
+-              control={
+-                <SharedTooltipTrigger
+-                  render={
+-                    <Button
+-                      type="button"
+-                      variant="outline"
+-                      size="icon-sm"
+-                      aria-label={gt`Refresh microphones`}
+-                      onClick={() => void refreshMicrophones()}
+-                    >
+-                      <RefreshCwIcon />
+-                    </Button>
+-                  }
+-                  label={
+-                    <>
+-                      <T>Refresh microphones</T>
+-                    </>
+-                  }
+-                />
+-              }
+-            >
+-              <div className="mt-3 pb-2">
+-                <MicrophoneOrderList order={order} devices={microphones} />
+-              </div>
+-            </SettingsRow>
+-            <MicrophoneTest
+-              key={selectedMicrophone}
+-              microphoneId={selectedMicrophone}
+-              onMicrophoneAccess={() => void refreshMicrophones()}
+-            />
+-            <SettingsRow
+-              {...setting("dictation-shortcut-mode")}
+-              title={gt`Dictation shortcut`}
+-              description={`${messages(SHORTCUT_MODES[settings.voiceShortcutMode].hint)}.`}
+-              control={
+-                <Select
+-                  value={settings.voiceShortcutMode}
+-                  onValueChange={(value) => {
+-                    if (value)
+-                      void updateClientSettings({ voiceShortcutMode: value as VoiceShortcutMode });
+-                  }}
+-                >
+-                  <SelectTrigger size="sm" aria-label={gt`Dictation shortcut mode`}>
+-                    <SelectValue>
+-                      {messages(SHORTCUT_MODES[settings.voiceShortcutMode].label)}
+-                    </SelectValue>
+-                  </SelectTrigger>
+-                  <SelectPopup align="end" alignItemWithTrigger={false}>
+-                    {(Object.keys(SHORTCUT_MODES) as VoiceShortcutMode[]).map((mode) => (
+-                      <SelectItem key={mode} value={mode}>
+-                        <span className="flex flex-col">
+-                          {messages(SHORTCUT_MODES[mode].label)}
+-                          <span className="text-xs text-muted-foreground">
+-                            {messages(SHORTCUT_MODES[mode].hint)}
+-                          </span>
++          <SettingsRow
++            {...setting("dictation-shortcut-mode")}
++            title={gt`Dictation shortcut`}
++            description={`${messages(SHORTCUT_MODES[settings.voiceShortcutMode].hint)}.`}
++            control={
++              <Select
++                value={settings.voiceShortcutMode}
++                onValueChange={(value) => {
++                  if (value)
++                    void updateClientSettings({ voiceShortcutMode: value as VoiceShortcutMode });
++                }}
++              >
++                <SelectTrigger size="sm" aria-label={gt`Dictation shortcut mode`}>
++                  <SelectValue>
++                    {messages(SHORTCUT_MODES[settings.voiceShortcutMode].label)}
++                  </SelectValue>
++                </SelectTrigger>
++                <SelectPopup align="end" alignItemWithTrigger={false}>
++                  {(Object.keys(SHORTCUT_MODES) as VoiceShortcutMode[]).map((mode) => (
++                    <SelectItem key={mode} value={mode}>
++                      <span className="flex flex-col">
++                        {messages(SHORTCUT_MODES[mode].label)}
++                        <span className="text-xs text-muted-foreground">
++                          {messages(SHORTCUT_MODES[mode].hint)}
+                         </span>
+-                      </SelectItem>
+-                    ))}
+-                  </SelectPopup>
+-                </Select>
+-              }
+-            />
+-          </AdvancedGroup>
++                      </span>
++                    </SelectItem>
++                  ))}
++                </SelectPopup>
++              </Select>
++            }
++          />
+           <AdvancedGroup title={gt`Recognition`}>
+             {model?.supportsTranslation ? (
+@@ -2089,4 +2057,40 @@
+         </AdvancedSettings>
+       </SettingsSection>
++      <SettingsSection id="voice-input" title={gt`Microphone`}>
++        <SettingsRow
++          {...setting("voice-microphone")}
++          title={gt`Microphone priority`}
++          description={gt`Transcription and Live Calls use the first connected microphone in this list.`}
++          control={
++            <SharedTooltipTrigger
++              render={
++                <Button
++                  type="button"
++                  variant="outline"
++                  size="icon-sm"
++                  aria-label={gt`Refresh microphones`}
++                  onClick={() => void refreshMicrophones()}
++                >
++                  <RefreshCwIcon />
++                </Button>
++              }
++              label={
++                <>
++                  <T>Refresh microphones</T>
++                </>
++              }
++            />
++          }
++        >
++          <div className="mt-3 pb-2">
++            <MicrophoneOrderList order={order} devices={microphones} />
++          </div>
++        </SettingsRow>
++        <MicrophoneTest
++          key={selectedMicrophone}
++          microphoneId={selectedMicrophone}
++          onMicrophoneAccess={() => void refreshMicrophones()}
++        />
++      </SettingsSection>
+       <ReadAloudSettingsSection />
+     </SettingsPageContainer>
+--- /dev/null
++++ b/apps/web/src/components/settings/LiveCallsSettingsSection.tsx
+@@ -0,0 +1,412 @@
++import {
++  AuthSettingsWriteScope,
++  type EnvironmentId,
++  type ServerSettings,
++} from "@t3tools/contracts";
++import { T, useGT, Var } from "gt-react";
++import { KeyRoundIcon, PhoneOffIcon } from "lucide-react";
++import { Fragment, useId, useState } from "react";
++import { useEnvironments, type EnvironmentPresentation } from "../../state/environments";
++import { serverEnvironment } from "../../state/server";
++import { useEnvironmentsWithScope } from "../../state/session";
++import { useAtomCommand } from "../../state/use-atom-command";
++import { Button } from "../ui/button";
++import {
++  Dialog,
++  DialogDescription,
++  DialogFooter,
++  DialogHeader,
++  DialogPanel,
++  DialogPopup,
++  DialogTitle,
++} from "../ui/dialog";
++import { Input } from "../ui/input";
++import { Label } from "../ui/label";
++import {
++  Select,
++  SelectGroup,
++  SelectGroupLabel,
++  SelectItem,
++  SelectPopup,
++  SelectTrigger,
++  SelectValue,
++} from "../ui/select";
++import { SharedTooltipTrigger } from "../ui/shared-tooltip";
++import { toastManager } from "../ui/toast";
++import { AdvancedSettings } from "./AdvancedSettings";
++import { VoiceModelEditor, VoiceModelSummary } from "./OpenAiVoiceModels";
++import {
++  callModelChoices,
++  callModels,
++  liveCallsPatch,
++  type LiveCallsPatch,
++} from "./liveCallsSettings";
++import { SecretInput } from "./SecretInput";
++import { useOptionalSettingsScope } from "./SettingsScopeContext";
++import { SettingsRow, SettingsSection } from "./settingsLayout";
++import { useSearchableSetting } from "./settingsSearch";
++import { SpeechProviderIcon } from "./SpeechProviderIcon";
++
++export function LiveCallsSettingsSection() {
++  const gt = useGT();
++  const setting = useSearchableSetting();
++  const catalog = useEnvironments();
++  const scope = useOptionalSettingsScope();
++  const machines = scope?.environments ?? catalog.environments;
++  const writable = useEnvironmentsWithScope(machines, AuthSettingsWriteScope);
++  const active = machines.filter((machine) => machine.serverConfig?.settings.liveCalls?.enabled);
++  const canEdit = (machine: EnvironmentPresentation) =>
++    machine.connection.phase === "connected" &&
++    !!machine.serverConfig?.settings.liveCalls &&
++    writable.has(machine.environmentId);
++  return (
++    <SettingsSection id="live-calls" title={gt`Live Calls`}>
++      {(active.length ? active : [null]).map((current, index) => (
++        <Fragment key={current?.environmentId ?? "off"}>
++          <SettingsRow
++            {...(index === 0 ? setting("voice-live-calls") : {})}
++            title={gt`Live Calls with`}
++            description={gt`Choose a cloud provider for calls in your threads.`}
++            control={<LiveCallsPicker current={current} machines={machines} canEdit={canEdit} />}
++          />
++          {current?.serverConfig && (
++            <LiveCallModels
++              environmentId={current.environmentId}
++              settings={current.serverConfig.settings.liveCalls}
++              disabled={!canEdit(current)}
++              anchor={index === 0}
++            />
++          )}
++        </Fragment>
++      ))}
++    </SettingsSection>
++  );
++}
++
++function LiveCallModels({
++  environmentId,
++  settings,
++  disabled,
++  anchor,
++}: {
++  environmentId: EnvironmentId;
++  settings: ServerSettings["liveCalls"];
++  disabled: boolean;
++  anchor: boolean;
++}) {
++  const gt = useGT();
++  const { models, selected, change } = callModelChoices(settings);
++  const update = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
++  const [busy, setBusy] = useState(false);
++  const persist = async (
++    liveCalls: Partial<Pick<ServerSettings["liveCalls"], "model" | "customModels">>,
++  ) => {
++    if (disabled || busy) return false;
++    setBusy(true);
++    try {
++      const result = await update({ environmentId, input: { patch: { liveCalls } } });
++      if (
++        result._tag !== "Success" ||
++        (liveCalls.model && result.value.liveCalls.model !== liveCalls.model)
++      ) {
++        toastManager.add({ type: "error", title: gt`Couldn’t save Live Calls models.` });
++        return false;
++      }
++      return true;
++    } finally {
++      setBusy(false);
++    }
++  };
++  return (
++    <>
++      <VoiceModelSummary selected={selected} title={gt`Model`} />
++      <AdvancedSettings targetIds={anchor ? ["voice-live-models"] : []} keepsState>
++        <h3 className="px-3 pt-4 pb-1 text-xs font-semibold text-muted-foreground sm:px-4">
++          <T>Models</T>
++        </h3>
++        <VoiceModelEditor
++          kind="calls"
++          anchor={anchor}
++          disabled={busy || disabled}
++          models={models}
++          selected={selected}
++          fixedCount={callModels.length}
++          select={(model) => void persist({ model })}
++          save={(model, previousId) => persist(change(previousId, model))}
++          remove={(id) => void persist(change(id))}
++        />
++      </AdvancedSettings>
++    </>
++  );
++}
++
++function LiveCallsPicker({
++  current,
++  machines,
++  canEdit,
++}: {
++  current: EnvironmentPresentation | null;
++  machines: readonly EnvironmentPresentation[];
++  canEdit: (machine: EnvironmentPresentation) => boolean;
++}) {
++  const gt = useGT();
++  const manage = gt`Manage Live Calls connection`;
++  const [editing, setEditing] = useState<EnvironmentId | null>(null);
++  const [busy, setBusy] = useState(false);
++  const target = machines.find((machine) => machine.environmentId === editing);
++  const saved = target?.serverConfig?.settings.liveCalls;
++  const update = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
++  const save = async (patch?: LiveCallsPatch) => {
++    if (busy || (current && !canEdit(current))) return;
++    setBusy(true);
++    try {
++      if (patch) {
++        if (!target || !canEdit(target)) return;
++        const result = await update({ environmentId: target.environmentId, input: { patch } });
++        if (result._tag !== "Success") {
++          toastManager.add({ type: "error", title: gt`Couldn’t save Live Calls settings.` });
++          return;
++        }
++        if (!result.value.liveCalls.enabled || !result.value.liveCalls.apiKey) {
++          toastManager.add({
++            type: "error",
++            title: gt`Check the Live Calls endpoint and enter a new API key.`,
++          });
++          return;
++        }
++        setEditing(null);
++      }
++      if (current && (!patch || current.environmentId !== target?.environmentId)) {
++        const result = await update({
++          environmentId: current.environmentId,
++          input: { patch: { liveCalls: { enabled: false } } },
++        });
++        if (result._tag !== "Success" || result.value.liveCalls.enabled) {
++          toastManager.add({
++            type: "error",
++            title: gt`Couldn’t turn off Live Calls on ${{ label: current.label }}.`,
++          });
++        }
++      }
++    } finally {
++      setBusy(false);
++    }
++  };
++  const disabled = busy || !!(current && !canEdit(current));
++  return (
++    <div className="flex w-full min-w-0 items-center gap-1.5 @min-[32rem]/settings-row:w-auto">
++      <Select
++        disabled={disabled}
++        value={current ? "cloud:" + current.environmentId : "off"}
++        onValueChange={(value) => {
++          if (value === "off") void save();
++          else {
++            const chosen = machines.find((machine) => "cloud:" + machine.environmentId === value);
++            if (chosen) setEditing(chosen.environmentId);
++          }
++        }}
++      >
++        <SelectTrigger
++          size="sm"
++          aria-label={gt`Live Calls with`}
++          className="min-w-0 @min-[32rem]/settings-row:w-auto @min-[32rem]/settings-row:max-w-72"
++        >
++          <SelectValue>
++            <span className="flex min-w-0 items-center gap-2">
++              {current ? (
++                <>
++                  <SpeechProviderIcon provider="openai" />
++                  <span className="truncate">
++                    OpenAI{" "}
++                    <span className="text-muted-foreground">
++                      <T>
++                        via <Var>{current.label}</Var>
++                      </T>
++                    </span>
++                  </span>
++                </>
++              ) : (
++                <>
++                  <PhoneOffIcon aria-hidden className="size-4" />
++                  <T>Off</T>
++                </>
++              )}
++            </span>
++          </SelectValue>
++        </SelectTrigger>
++        <SelectPopup>
++          <SelectItem value="off">
++            <T>Off</T>
++          </SelectItem>
++          {machines.map((machine) => (
++            <SelectGroup key={machine.environmentId}>
++              <SelectGroupLabel>
++                <T>
++                  Cloud via <Var>{machine.label}</Var>
++                </T>
++              </SelectGroupLabel>
++              <SelectItem
++                value={"cloud:" + machine.environmentId}
++                disabled={
++                  !canEdit(machine) ||
++                  (machine !== current && machine.serverConfig?.settings.liveCalls?.enabled)
++                }
++                aria-label={gt`OpenAI via ${{ label: machine.label }}`}
++              >
++                <span className="flex items-center gap-2">
++                  <SpeechProviderIcon provider="openai" />
++                  OpenAI
++                </span>
++              </SelectItem>
++            </SelectGroup>
++          ))}
++        </SelectPopup>
++      </Select>
++      {current && (
++        <SharedTooltipTrigger
++          label={manage}
++          render={
++            <Button
++              type="button"
++              size="icon-sm"
++              variant="ghost"
++              aria-label={manage}
++              disabled={disabled}
++              onClick={() => setEditing(current.environmentId)}
++            >
++              <KeyRoundIcon aria-hidden className="size-4" />
++            </Button>
++          }
++        />
++      )}
++      {target && saved && (
++        <LiveCallsDialog
++          key={target.environmentId}
++          saved={saved}
++          label={target.label}
++          previous={current && current !== target ? current.label : null}
++          busy={busy}
++          disabled={disabled || !canEdit(target)}
++          save={save}
++          close={() => setEditing(null)}
++        />
++      )}
++    </div>
++  );
++}
++
++function LiveCallsDialog({
++  saved,
++  label,
++  previous,
++  busy,
++  disabled,
++  save,
++  close,
++}: {
++  saved: ServerSettings["liveCalls"];
++  label: string;
++  previous: string | null;
++  busy: boolean;
++  disabled: boolean;
++  save: (patch: LiveCallsPatch) => Promise<void>;
++  close: () => void;
++}) {
++  const gt = useGT();
++  const id = useId();
++  const [url, setUrl] = useState(saved.baseUrl);
++  const [draft, setDraft] = useState("");
++  const patch = liveCallsPatch(saved, url, draft);
++  return (
++    <Dialog
++      open
++      onOpenChange={(open) => {
++        if (!open && !busy) close();
++      }}
++    >
++      <DialogPopup className="max-w-md" showCloseButton={!busy}>
++        <DialogHeader>
++          <DialogTitle>
++            <T>
++              OpenAI via <Var>{label}</Var>
++            </T>
++          </DialogTitle>
++          <DialogDescription>
++            <T>
++              Live Calls sends audio and thread context to this endpoint. Its API key is separate
++              from Transcription.
++            </T>
++            {previous && (
++              <>
++                {" "}
++                <T>
++                  Saving turns off Live Calls on <Var>{previous}</Var>.
++                </T>
++              </>
++            )}
++          </DialogDescription>
++        </DialogHeader>
++        <DialogPanel>
++          <form
++            id={id}
++            className="grid gap-4"
++            onSubmit={(event) => {
++              event.preventDefault();
++              if (!disabled && typeof patch !== "string") void save(patch);
++            }}
++          >
++            <div className="grid gap-2">
++              <Label htmlFor={id + "-url"}>
++                <T>Base URL</T>
++              </Label>
++              <Input
++                id={id + "-url"}
++                value={url}
++                spellCheck={false}
++                autoComplete="off"
++                disabled={busy}
++                onChange={(event) => setUrl(event.target.value)}
++              />
++              {patch === "url" && (
++                <p role="alert" className="text-xs text-destructive">
++                  <T>Use HTTPS or a local loopback URL without credentials, query, or fragment.</T>
++                </p>
++              )}
++            </div>
++            <div className="grid gap-2">
++              <Label htmlFor={id + "-key"}>
++                <T>API key</T>
++              </Label>
++              <SecretInput
++                id={id + "-key"}
++                configured={!!saved.apiKey && patch !== "required"}
++                placeholder={gt`Enter API key`}
++                disabled={busy}
++                value={draft}
++                onChange={(event) => setDraft(event.target.value)}
++              />
++              {patch === "required" && saved.apiKey && (
++                <p className="text-xs text-muted-foreground">
++                  <T>Enter a new key for this endpoint.</T>
++                </p>
++              )}
++              {patch === "key" && (
++                <p role="alert" className="text-xs text-destructive">
++                  <T>Enter a valid API key.</T>
++                </p>
++              )}
++            </div>
++          </form>
++        </DialogPanel>
++        <DialogFooter>
++          <Button type="button" variant="outline" disabled={busy} onClick={close}>
++            <T>Cancel</T>
++          </Button>
++          <Button type="submit" form={id} disabled={disabled || typeof patch === "string"}>
++            <T>Save</T>
++          </Button>
++        </DialogFooter>
++      </DialogPopup>
++    </Dialog>
++  );
++}
+--- /dev/null
++++ b/apps/web/src/components/settings/liveCallsSettings.ts
+@@ -0,0 +1,55 @@
++import {
++  DEFAULT_SERVER_SETTINGS,
++  CloudSpeechApiKey,
++  normalizeOpenAiVoiceBaseUrl,
++  type ServerSettings,
++} from "@t3tools/contracts";
++import * as Schema from "effect/Schema";
++
++const validKey = Schema.is(CloudSpeechApiKey);
++
++export function liveCallsPatch(saved: ServerSettings["liveCalls"], url: string, draft: string) {
++  const baseUrl = normalizeOpenAiVoiceBaseUrl(url.trim());
++  if (!baseUrl) return "url";
++  const apiKey = draft.trim();
++  if (apiKey && !validKey(apiKey)) return "key";
++  if (!apiKey && (!saved.apiKey || baseUrl !== normalizeOpenAiVoiceBaseUrl(saved.baseUrl))) {
++    return "required";
++  }
++  return { liveCalls: { enabled: true, baseUrl, ...(apiKey ? { apiKey } : {}) } };
++}
++export type LiveCallsPatch = Exclude<ReturnType<typeof liveCallsPatch>, string>;
++
++type Calls = ServerSettings["liveCalls"];
++export type CallModel = Calls["customModels"][number];
++export const callModels: readonly CallModel[] = [
++  { id: "gpt-realtime", name: "GPT Realtime" },
++  { id: "gpt-realtime-mini", name: "GPT Realtime Mini" },
++  { id: "gpt-realtime-1.5", name: "GPT Realtime 1.5" },
++  { id: "gpt-realtime-2", name: "GPT Realtime 2" },
++  { id: "gpt-realtime-2.1", name: "GPT Realtime 2.1" },
++  { id: "gpt-realtime-2.1-mini", name: "GPT Realtime 2.1 Mini" },
++  { id: "gpt-live-1.1-codex", name: "GPT Live 1.1 Codex" },
++];
++
++export function callModelChoices(settings: Calls) {
++  const models = new Map(callModels.map((model) => [model.id, model]));
++  for (const model of settings.customModels ?? []) {
++    if (!models.has(model.id)) models.set(model.id, model);
++  }
++  // A model set through the RPC may predate the editable catalog.
++  if (!models.has(settings.model)) models.set(settings.model, { id: settings.model });
++  const all = [...models.values()];
++  const custom = all.slice(callModels.length);
++  function change(previousId?: string, replacement?: CallModel) {
++    const customModels = custom.filter((m) => m.id !== previousId);
++    if (replacement) customModels.push(replacement);
++    return {
++      customModels,
++      ...(previousId === settings.model
++        ? { model: replacement?.id ?? DEFAULT_SERVER_SETTINGS.liveCalls.model }
++        : {}),
++    };
++  }
++  return { models: all, selected: models.get(settings.model)!, change };
++}
+--- /dev/null
++++ b/apps/web/src/components/settings/liveCallsSettings.test.ts
+@@ -0,0 +1,77 @@
++import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++import { callModelChoices, liveCallsPatch } from "./liveCallsSettings";
++import { searchSettings } from "./settingsSearch";
++
++describe("Live Calls settings", () => {
++  const defaults = DEFAULT_SERVER_SETTINGS.liveCalls;
++  const saved = { ...defaults, apiKey: "masked" };
++  const alternate = "https://gateway.example.test/v1";
++
++  it("starts off and requires a dedicated key", () => {
++    expect(defaults.enabled).toBe(false);
++    expect(liveCallsPatch(defaults, defaults.baseUrl, "")).toBe("required");
++  });
++
++  it("only writes Live Calls fields and preserves the configured model", () => {
++    expect(liveCallsPatch(defaults, alternate + "/", "  test-key ")).toEqual({
++      liveCalls: { enabled: true, baseUrl: alternate, apiKey: "test-key" },
++    });
++  });
++
++  it("keeps a stored key only at the same endpoint and never resubmits its placeholder", () => {
++    expect(liveCallsPatch(saved, saved.baseUrl + "/", "")).toEqual({
++      liveCalls: { enabled: true, baseUrl: saved.baseUrl },
++    });
++    expect(liveCallsPatch(saved, alternate, "")).toBe("required");
++  });
++
++  it("rejects unsafe endpoints and malformed credentials", () => {
++    expect(liveCallsPatch(saved, "http://insecure.example.test", "test-key")).toBe("url");
++    expect(liveCallsPatch(saved, alternate, "invalid key")).toBe("key");
++  });
++
++  it("finds the Live Calls row in Voice & Calls", () => {
++    expect(searchSettings("live calls openai")[0]?.id).toBe("voice-live-calls");
++  });
++});
++
++describe("Live Calls models", () => {
++  const defaults = DEFAULT_SERVER_SETTINGS.liveCalls;
++  const custom = { id: "proxy/live", name: "Custom Live" };
++
++  it("offers six Realtime models and Codex Live with GPT Realtime 2 selected", () => {
++    const choices = callModelChoices(defaults);
++    expect(choices.selected).toEqual({ id: "gpt-realtime-2", name: "GPT Realtime 2" });
++    expect(choices.models.map((model) => model.id)).toEqual([
++      "gpt-realtime",
++      "gpt-realtime-mini",
++      "gpt-realtime-1.5",
++      "gpt-realtime-2",
++      "gpt-realtime-2.1",
++      "gpt-realtime-2.1-mini",
++      "gpt-live-1.1-codex",
++    ]);
++  });
++
++  it("keeps selection on add, follows edits and resets on removal", () => {
++    const added = callModelChoices(defaults).change(undefined, custom);
++    expect(added).toEqual({ customModels: [custom] });
++    const active = { ...defaults, ...added, model: custom.id };
++    const edit = callModelChoices(active).change(custom.id, { id: "proxy/updated" });
++    const after = callModelChoices({ ...active, ...edit });
++    expect(after.selected.id).toBe("proxy/updated");
++    expect(after.change(after.selected.id)).toEqual({ customModels: [], model: "gpt-realtime-2" });
++  });
++
++  it("shows previously configured IDs and protects built-in labels", () => {
++    const choices = callModelChoices({
++      ...defaults,
++      model: custom.id,
++      customModels: [{ id: defaults.model, name: "override" }],
++    });
++    expect(choices.selected.id).toBe(custom.id);
++    expect(choices.models.find((m) => m.id === defaults.model)?.name).toBe("GPT Realtime 2");
++    expect(searchSettings("live calls models")[0]?.id).toBe("voice-live-models");
++  });
++});
+--- /dev/null
++++ b/apps/web/src/speech/liveCallMicrophone.ts
+@@ -0,0 +1,25 @@
++import { chooseRecordingMicrophone } from "./browserMicrophones";
++import { requestMicrophone } from "./requestMicrophone";
++
++/** Attach before creating the audio-only offer. Abort the call signal on teardown. */
++export async function attachLiveCallMicrophone(
++  peer: Pick<RTCPeerConnection, "addTrack">,
++  signal: AbortSignal,
++): Promise<MediaStreamTrack> {
++  signal.throwIfAborted();
++  const deviceId = await chooseRecordingMicrophone();
++  signal.throwIfAborted();
++  const stream = await requestMicrophone(deviceId, signal);
++  const stop = () => stream.getTracks().forEach((track) => track.stop());
++  try {
++    signal.throwIfAborted();
++    const [track] = stream.getAudioTracks();
++    if (!track) throw new DOMException("No microphone track", "NotFoundError");
++    peer.addTrack(track, stream);
++    signal.addEventListener("abort", stop, { once: true });
++    return track;
++  } catch (error) {
++    stop();
++    throw error;
++  }
++}
+--- /dev/null
++++ b/apps/web/src/speech/liveCallMicrophone.test.ts
+@@ -0,0 +1,74 @@
++import { afterEach, expect, it, vi } from "vite-plus/test";
++import { attachLiveCallMicrophone } from "./liveCallMicrophone";
++import { chooseRecordingMicrophone } from "./browserMicrophones";
++
++import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
++
++const previous = getClientSettings();
++afterEach(() => {
++  vi.unstubAllGlobals();
++  __setClientSettingsForTests(previous);
++});
++
++function setup() {
++  __setClientSettingsForTests({
++    ...previous,
++    voiceMicrophones: [
++      { kind: "device", deviceId: "missing", label: "Missing" },
++      { kind: "device", deviceId: "usb", label: "USB" },
++      { kind: "default" },
++    ],
++  });
++  const track = { stop: vi.fn() };
++  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
++  const getUserMedia = vi.fn().mockResolvedValue(stream);
++  const enumerateDevices = vi
++    .fn()
++    .mockResolvedValue([{ kind: "audioinput", deviceId: "usb", label: "USB" }]);
++  vi.stubGlobal("navigator", { mediaDevices: { enumerateDevices, getUserMedia } });
++  return {
++    track,
++    stream,
++    getUserMedia,
++    enumerateDevices,
++    peer: { addTrack: vi.fn() },
++    call: new AbortController(),
++  };
++}
++
++it("uses dictation's first connected microphone and releases it on hangup", async () => {
++  const { call, peer, stream, track, getUserMedia } = setup();
++  expect(await chooseRecordingMicrophone()).toBe("usb");
++  expect(await attachLiveCallMicrophone(peer, call.signal)).toBe(track);
++  expect(getUserMedia).toHaveBeenCalledWith({ audio: { deviceId: { exact: "usb" } } });
++  expect(peer.addTrack).toHaveBeenCalledWith(track, stream);
++  call.abort();
++  expect(track.stop).toHaveBeenCalledOnce();
++});
++
++it("uses system default if saved microphones are disconnected", async () => {
++  const { call, peer, enumerateDevices, getUserMedia } = setup();
++  enumerateDevices.mockResolvedValue([
++    { kind: "audioinput", deviceId: "default", label: "Default" },
++  ]);
++  await attachLiveCallMicrophone(peer, call.signal);
++  expect(getUserMedia).toHaveBeenCalledWith({ audio: true });
++  call.abort();
++});
++
++it("does not open a microphone if the call ends during device lookup", async () => {
++  const { call, peer, getUserMedia } = setup();
++  const result = attachLiveCallMicrophone(peer, call.signal);
++  call.abort();
++  await expect(result).rejects.toMatchObject({ name: "AbortError" });
++  expect(getUserMedia).not.toHaveBeenCalled();
++});
++
++it("stops capture if the peer refuses the track", async () => {
++  const { call, peer, track } = setup();
++  peer.addTrack.mockImplementation(() => {
++    throw new Error("closed");
++  });
++  await expect(attachLiveCallMicrophone(peer, call.signal)).rejects.toThrow("closed");
++  expect(track.stop).toHaveBeenCalledOnce();
++});

@@ -32,7 +32,7 @@ trap cleanup EXIT
 tree="$staging/source"
 mkdir "$tree"
 git -C "$source_dir" archive "$revision" | tar -x -C "$tree"
-for patch in patches/relay.patch patches/unlimited.patch patches/clerk-migration.patch patches/pwa-titlebar.patch patches/voice-transcription.patch patches/openai-voice.patch patches/thread-live.patch patches/tailwind-scan.patch; do
+for patch in patches/relay.patch patches/unlimited.patch patches/clerk-migration.patch patches/pwa-titlebar.patch patches/voice-transcription.patch patches/openai-voice.patch patches/thread-live.patch patches/voice-calls.patch patches/tailwind-scan.patch; do
   echo "Checking $patch"
   GIT_CEILING_DIRECTORIES="$staging" git -C "$tree" apply --whitespace=error < "$patch"
 done
