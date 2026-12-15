@@ -348,8 +348,8 @@
 @@ -1519,4 +1517,9 @@
      <SettingsPageContainer
        searchTargetFallbacks={{
-+        "voice-live-models": (settingsScope?.environments ?? environments).some(
-+          (machine) => machine.serverConfig?.settings.liveCalls?.enabled,
++        "voice-live-models": settingsScope?.targets.some(
++          (target) => target.settings.liveCalls.enabled,
 +        )
 +          ? undefined
 +          : "voice-live-calls",
@@ -508,16 +508,18 @@
      </SettingsPageContainer>
 --- /dev/null
 +++ b/apps/web/src/components/settings/LiveCallsSettingsSection.tsx
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,417 @@
 +import {
 +  AuthSettingsWriteScope,
++  DEFAULT_SERVER_SETTINGS,
 +  type EnvironmentId,
 +  type ServerSettings,
 +} from "@t3tools/contracts";
 +import { T, useGT, Var } from "gt-react";
 +import { KeyRoundIcon, PhoneOffIcon } from "lucide-react";
-+import { Fragment, useId, useState } from "react";
-+import { useEnvironments, type EnvironmentPresentation } from "../../state/environments";
++import { useId, useState } from "react";
++import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
++import { writeScopedSettings } from "./useScopedSettings";
 +import { serverEnvironment } from "../../state/server";
 +import { useEnvironmentsWithScope } from "../../state/session";
 +import { useAtomCommand } from "../../state/use-atom-command";
@@ -551,76 +553,90 @@
 +  callModels,
 +  liveCallsPatch,
 +  type LiveCallsPatch,
++  type LiveChange,
++  planLiveCalls,
++  withLiveKey,
 +} from "./liveCallsSettings";
 +import { SecretInput } from "./SecretInput";
-+import { useOptionalSettingsScope } from "./SettingsScopeContext";
++import { useSettingsScope } from "./SettingsScopeContext";
 +import { SettingsRow, SettingsSection } from "./settingsLayout";
 +import { useSearchableSetting } from "./settingsSearch";
 +import { SpeechProviderIcon } from "./SpeechProviderIcon";
 +
 +export function LiveCallsSettingsSection() {
-+  const gt = useGT();
-+  const setting = useSearchableSetting();
-+  const catalog = useEnvironments();
-+  const scope = useOptionalSettingsScope();
-+  const machines = scope?.environments ?? catalog.environments;
-+  const writable = useEnvironmentsWithScope(machines, AuthSettingsWriteScope);
-+  const active = machines.filter((machine) => machine.serverConfig?.settings.liveCalls?.enabled);
-+  const canEdit = (machine: EnvironmentPresentation) =>
-+    machine.connection.phase === "connected" &&
-+    !!machine.serverConfig?.settings.liveCalls &&
-+    writable.has(machine.environmentId);
-+  return (
-+    <SettingsSection id="live-calls" title={gt`Live Calls`}>
-+      {(active.length ? active : [null]).map((current, index) => (
-+        <Fragment key={current?.environmentId ?? "off"}>
-+          <SettingsRow
-+            {...(index === 0 ? setting("voice-live-calls") : {})}
-+            title={gt`Live Calls with`}
-+            description={gt`Choose a cloud provider for calls in your threads.`}
-+            control={<LiveCallsPicker current={current} machines={machines} canEdit={canEdit} />}
-+          />
-+          {current?.serverConfig && (
-+            <LiveCallModels
-+              environmentId={current.environmentId}
-+              settings={current.serverConfig.settings.liveCalls}
-+              disabled={!canEdit(current)}
-+              anchor={index === 0}
-+            />
-+          )}
-+        </Fragment>
-+      ))}
-+    </SettingsSection>
-+  );
++  const { targets, scope } = useSettingsScope();
++  // Discard open credential and model drafts when the destination set changes.
++  const key = JSON.stringify([scope.kind, targets.map((t) => [t.environmentId, t.projectId])]);
++  return <ScopedLiveCalls key={key} />;
 +}
 +
-+function LiveCallModels({
-+  environmentId,
-+  settings,
-+  disabled,
-+  anchor,
-+}: {
-+  environmentId: EnvironmentId;
-+  settings: ServerSettings["liveCalls"];
-+  disabled: boolean;
-+  anchor: boolean;
-+}) {
++function ScopedLiveCalls() {
 +  const gt = useGT();
-+  const { models, selected, change } = callModelChoices(settings);
++  const setting = useSearchableSetting();
++  const { scope, connectedEnvironments: machines, targets } = useSettingsScope();
++  const writable = useEnvironmentsWithScope(machines, AuthSettingsWriteScope);
 +  const update = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
 +  const [busy, setBusy] = useState(false);
++  const [editing, setEditing] = useState<{ machine?: EnvironmentId } | null>(null);
++  const disabled = busy || !targets.length || targets.some((t) => !writable.has(t.environmentId));
++  const first = targets[0]?.settings.liveCalls ?? DEFAULT_SERVER_SETTINGS.liveCalls;
++  const mixed = targets.some((t) => t.settings.liveCalls.enabled !== first.enabled);
++  const modelMixed = targets.some((t) => t.settings.liveCalls.model !== first.model);
++  const enabled = targets.some((t) => t.settings.liveCalls.enabled);
++  const choices = targets.map((t) => callModelChoices(t.settings.liveCalls));
++  const models = [
++    ...new Map(choices.flatMap((c) => c.models.map((m) => [m.id, m] as const))).values(),
++  ];
++  const selected = modelMixed ? { id: "", name: gt`Mixed` } : callModelChoices(first).selected;
++  const manage = gt`Manage Live Calls connection`;
++  const labels = machines.map((m) => m.label).join(", ");
++  const destinations = targets.filter(
++    (t) => !editing?.machine || t.environmentId === editing.machine,
++  );
++  const example = destinations[0]?.settings.liveCalls;
++  const sameEndpoint = destinations.every((t) => t.settings.liveCalls.baseUrl === example?.baseUrl);
 +  const persist = async (
-+    liveCalls: Partial<Pick<ServerSettings["liveCalls"], "model" | "customModels">>,
++    change: LiveChange,
++    destination?: { machine?: EnvironmentId },
++    key?: string,
 +  ) => {
-+    if (disabled || busy) return false;
++    if (disabled) return false;
++    const selectedMachines = machines.filter(
++      (m) => !destination?.machine || destination.machine === m.environmentId,
++    );
 +    setBusy(true);
 +    try {
-+      const result = await update({ environmentId, input: { patch: { liveCalls } } });
++      const result = await writeScopedSettings(
++        selectedMachines,
++        (current) => planLiveCalls(scope, current, change),
++        async ({ environmentId, input }) => {
++          const response = await update({
++            environmentId,
++            input: { patch: withLiveKey(input.patch, key) },
++          });
++          if (
++            response._tag === "Success" &&
++            destination &&
++            targets.some((t) => {
++              if (t.environmentId !== environmentId) return false;
++              const calls = resolveProjectSettings(response.value, t.projectId).settings.liveCalls;
++              return !calls.enabled || !calls.apiKey;
++            })
++          )
++            return { _tag: "Failure" as const };
++          return response;
++        },
++        () => {},
++      );
 +      if (
-+        result._tag !== "Success" ||
-+        (liveCalls.model && result.value.liveCalls.model !== liveCalls.model)
++        result.failedEnvironments.length ||
++        result.savedEnvironmentCount !== selectedMachines.length
 +      ) {
-+        toastManager.add({ type: "error", title: gt`Couldn’t save Live Calls models.` });
++        const failed = result.failedEnvironments.map((m) => m.label).join(", ") || labels;
++        toastManager.add({
++          type: "error",
++          title: gt`Couldn’t save Live Calls settings on ${{ failed }}.`,
++        });
 +        return false;
 +      }
 +      return true;
@@ -629,187 +645,176 @@
 +    }
 +  };
 +  return (
-+    <>
-+      <VoiceModelSummary selected={selected} title={gt`Model`} />
-+      <AdvancedSettings targetIds={anchor ? ["voice-live-models"] : []} keepsState>
-+        <h3 className="px-3 pt-4 pb-1 text-xs font-semibold text-muted-foreground sm:px-4">
-+          <T>Models</T>
-+        </h3>
-+        <VoiceModelEditor
-+          kind="calls"
-+          anchor={anchor}
-+          disabled={busy || disabled}
-+          models={models}
-+          selected={selected}
-+          fixedCount={callModels.length}
-+          select={(model) => void persist({ model })}
-+          save={(model, previousId) => persist(change(previousId, model))}
-+          remove={(id) => void persist(change(id))}
-+        />
-+      </AdvancedSettings>
-+    </>
-+  );
-+}
-+
-+function LiveCallsPicker({
-+  current,
-+  machines,
-+  canEdit,
-+}: {
-+  current: EnvironmentPresentation | null;
-+  machines: readonly EnvironmentPresentation[];
-+  canEdit: (machine: EnvironmentPresentation) => boolean;
-+}) {
-+  const gt = useGT();
-+  const manage = gt`Manage Live Calls connection`;
-+  const [editing, setEditing] = useState<EnvironmentId | null>(null);
-+  const [busy, setBusy] = useState(false);
-+  const target = machines.find((machine) => machine.environmentId === editing);
-+  const saved = target?.serverConfig?.settings.liveCalls;
-+  const update = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
-+  const save = async (patch?: LiveCallsPatch) => {
-+    if (busy || (current && !canEdit(current))) return;
-+    setBusy(true);
-+    try {
-+      if (patch) {
-+        if (!target || !canEdit(target)) return;
-+        const result = await update({ environmentId: target.environmentId, input: { patch } });
-+        if (result._tag !== "Success") {
-+          toastManager.add({ type: "error", title: gt`Couldn’t save Live Calls settings.` });
-+          return;
++    <SettingsSection id="live-calls" title={gt`Live Calls`}>
++      <SettingsRow
++        {...setting("voice-live-calls")}
++        serverScoped
++        settingKeys={["liveCalls"]}
++        title={gt`Live Calls with`}
++        description={
++          machines.length > 1
++            ? gt`Changes apply to the connected environments in this scope. Choose a specific machine to configure only its connection.`
++            : gt`Choose a cloud provider for calls in your threads.`
 +        }
-+        if (!result.value.liveCalls.enabled || !result.value.liveCalls.apiKey) {
-+          toastManager.add({
-+            type: "error",
-+            title: gt`Check the Live Calls endpoint and enter a new API key.`,
-+          });
-+          return;
-+        }
-+        setEditing(null);
-+      }
-+      if (current && (!patch || current.environmentId !== target?.environmentId)) {
-+        const result = await update({
-+          environmentId: current.environmentId,
-+          input: { patch: { liveCalls: { enabled: false } } },
-+        });
-+        if (result._tag !== "Success" || result.value.liveCalls.enabled) {
-+          toastManager.add({
-+            type: "error",
-+            title: gt`Couldn’t turn off Live Calls on ${{ label: current.label }}.`,
-+          });
-+        }
-+      }
-+    } finally {
-+      setBusy(false);
-+    }
-+  };
-+  const disabled = busy || !!(current && !canEdit(current));
-+  return (
-+    <div className="flex w-full min-w-0 items-center gap-1.5 @min-[32rem]/settings-row:w-auto">
-+      <Select
-+        disabled={disabled}
-+        value={current ? "cloud:" + current.environmentId : "off"}
-+        onValueChange={(value) => {
-+          if (value === "off") void save();
-+          else {
-+            const chosen = machines.find((machine) => "cloud:" + machine.environmentId === value);
-+            if (chosen) setEditing(chosen.environmentId);
-+          }
-+        }}
-+      >
-+        <SelectTrigger
-+          size="sm"
-+          aria-label={gt`Live Calls with`}
-+          className="min-w-0 @min-[32rem]/settings-row:w-auto @min-[32rem]/settings-row:max-w-72"
-+        >
-+          <SelectValue>
-+            <span className="flex min-w-0 items-center gap-2">
-+              {current ? (
-+                <>
-+                  <SpeechProviderIcon provider="openai" />
-+                  <span className="truncate">
-+                    OpenAI{" "}
-+                    <span className="text-muted-foreground">
-+                      <T>
-+                        via <Var>{current.label}</Var>
-+                      </T>
-+                    </span>
-+                  </span>
-+                </>
-+              ) : (
-+                <>
-+                  <PhoneOffIcon aria-hidden className="size-4" />
-+                  <T>Off</T>
-+                </>
-+              )}
-+            </span>
-+          </SelectValue>
-+        </SelectTrigger>
-+        <SelectPopup>
-+          <SelectItem value="off">
-+            <T>Off</T>
-+          </SelectItem>
-+          {machines.map((machine) => (
-+            <SelectGroup key={machine.environmentId}>
-+              <SelectGroupLabel>
-+                <T>
-+                  Cloud via <Var>{machine.label}</Var>
-+                </T>
-+              </SelectGroupLabel>
-+              <SelectItem
-+                value={"cloud:" + machine.environmentId}
-+                disabled={
-+                  !canEdit(machine) ||
-+                  (machine !== current && machine.serverConfig?.settings.liveCalls?.enabled)
-+                }
-+                aria-label={gt`OpenAI via ${{ label: machine.label }}`}
-+              >
-+                <span className="flex items-center gap-2">
-+                  <SpeechProviderIcon provider="openai" />
-+                  OpenAI
-+                </span>
-+              </SelectItem>
-+            </SelectGroup>
-+          ))}
-+        </SelectPopup>
-+      </Select>
-+      {current && (
-+        <SharedTooltipTrigger
-+          label={manage}
-+          render={
-+            <Button
-+              type="button"
-+              size="icon-sm"
-+              variant="ghost"
-+              aria-label={manage}
++        control={
++          <div className="flex w-full min-w-0 items-center gap-1.5 @min-[32rem]/settings-row:w-auto">
++            <Select
 +              disabled={disabled}
-+              onClick={() => setEditing(current.environmentId)}
++              value={mixed ? "mixed" : enabled ? "all" : "off"}
++              onValueChange={(value) => {
++                if (value === "off") void persist(() => ({ enabled: false }));
++                else if (value === "all") setEditing({});
++                else {
++                  const machine = machines.find((m) => "cloud:" + m.environmentId === value);
++                  if (machine) setEditing({ machine: machine.environmentId });
++                }
++              }}
 +            >
-+              <KeyRoundIcon aria-hidden className="size-4" />
-+            </Button>
-+          }
-+        />
-+      )}
-+      {target && saved && (
++              <SelectTrigger
++                size="sm"
++                aria-label={gt`Live Calls with`}
++                className="min-w-0 @min-[32rem]/settings-row:w-auto @min-[32rem]/settings-row:max-w-72"
++              >
++                <SelectValue>
++                  <span className="flex min-w-0 items-center gap-2">
++                    {mixed ? (
++                      gt`Mixed`
++                    ) : enabled ? (
++                      <>
++                        <SpeechProviderIcon provider="openai" />
++                        <span className="truncate">
++                          OpenAI{" "}
++                          <span className="text-muted-foreground">
++                            {machines.length > 1
++                              ? gt`via all selected environments`
++                              : gt`via ${{ label: labels }}`}
++                          </span>
++                        </span>
++                      </>
++                    ) : (
++                      <>
++                        <PhoneOffIcon aria-hidden className="size-4" />
++                        <T>Off</T>
++                      </>
++                    )}
++                  </span>
++                </SelectValue>
++              </SelectTrigger>
++              <SelectPopup>
++                <SelectItem value="off">
++                  <T>Off</T>
++                </SelectItem>
++                {machines.length > 1 && (
++                  <SelectGroup>
++                    <SelectGroupLabel>
++                      <T>All selected environments</T>
++                    </SelectGroupLabel>
++                    <SelectItem value="all">
++                      <span className="flex items-center gap-2">
++                        <SpeechProviderIcon provider="openai" />
++                        OpenAI
++                      </span>
++                    </SelectItem>
++                  </SelectGroup>
++                )}
++                {machines.map((machine) => (
++                  <SelectGroup key={machine.environmentId}>
++                    <SelectGroupLabel>
++                      <T>
++                        Cloud via <Var>{machine.label}</Var>
++                      </T>
++                    </SelectGroupLabel>
++                    <SelectItem
++                      value={machines.length === 1 ? "all" : "cloud:" + machine.environmentId}
++                      aria-label={gt`OpenAI via ${{ label: machine.label }}`}
++                    >
++                      <span className="flex items-center gap-2">
++                        <SpeechProviderIcon provider="openai" />
++                        OpenAI
++                      </span>
++                    </SelectItem>
++                  </SelectGroup>
++                ))}
++              </SelectPopup>
++            </Select>
++            {enabled && (
++              <SharedTooltipTrigger
++                label={manage}
++                render={
++                  <Button
++                    type="button"
++                    size="icon-sm"
++                    variant="ghost"
++                    disabled={disabled}
++                    aria-label={manage}
++                    onClick={() => setEditing({})}
++                  >
++                    <KeyRoundIcon aria-hidden className="size-4" />
++                  </Button>
++                }
++              />
++            )}
++          </div>
++        }
++      />
++      {editing && example && (
 +        <LiveCallsDialog
-+          key={target.environmentId}
-+          saved={saved}
-+          label={target.label}
-+          previous={current && current !== target ? current.label : null}
++          saved={{
++            ...example,
++            baseUrl: sameEndpoint ? example.baseUrl : "",
++            apiKey:
++              sameEndpoint && destinations.every((t) => t.settings.liveCalls.apiKey)
++                ? example.apiKey
++                : "",
++          }}
++          label={destinations.map((t) => t.label).join(", ")}
++          multiple={destinations.length > 1}
 +          busy={busy}
-+          disabled={disabled || !canEdit(target)}
-+          save={save}
++          disabled={disabled}
++          save={async ({ liveCalls: { apiKey, baseUrl } }) => {
++            if (
++              await persist(
++                () => (apiKey ? { enabled: true, baseUrl } : { enabled: true }),
++                editing,
++                apiKey,
++              )
++            )
++              setEditing(null);
++          }}
 +          close={() => setEditing(null)}
 +        />
 +      )}
-+    </div>
++      {enabled && (
++        <>
++          <VoiceModelSummary selected={selected} title={gt`Model`} />
++          <AdvancedSettings targetIds={["voice-live-models"]} keepsState>
++            <h3 className="px-3 pt-4 pb-1 text-xs font-semibold text-muted-foreground sm:px-4">
++              <T>Models</T>
++            </h3>
++            <VoiceModelEditor
++              kind="calls"
++              anchor
++              disabled={disabled}
++              models={models}
++              selected={selected}
++              fixedCount={callModels.length}
++              select={(model) => void persist(() => ({ model }))}
++              save={(model, previousId) =>
++                persist((current) => callModelChoices(current).change(previousId, model))
++              }
++              remove={(id) => void persist((current) => callModelChoices(current).change(id))}
++            />
++          </AdvancedSettings>
++        </>
++      )}
++    </SettingsSection>
 +  );
 +}
 +
 +function LiveCallsDialog({
 +  saved,
 +  label,
-+  previous,
++  multiple,
 +  busy,
 +  disabled,
 +  save,
@@ -817,7 +822,7 @@
 +}: {
 +  saved: ServerSettings["liveCalls"];
 +  label: string;
-+  previous: string | null;
++  multiple: boolean;
 +  busy: boolean;
 +  disabled: boolean;
 +  save: (patch: LiveCallsPatch) => Promise<void>;
@@ -847,13 +852,13 @@
 +              Live Calls sends audio and thread context to this endpoint. Its API key is separate
 +              from Transcription.
 +            </T>
-+            {previous && (
-+              <>
-+                {" "}
++            {multiple && (
++              <strong className="mt-2 block">
 +                <T>
-+                  Saving turns off Live Calls on <Var>{previous}</Var>.
++                  Saving applies this connection to all listed destinations. A new key will be
++                  stored on each of them.
 +                </T>
-+              </>
++              </strong>
 +            )}
 +          </DialogDescription>
 +        </DialogHeader>
@@ -923,14 +928,19 @@
 +}
 --- /dev/null
 +++ b/apps/web/src/components/settings/liveCallsSettings.ts
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,105 @@
 +import {
 +  DEFAULT_SERVER_SETTINGS,
 +  CloudSpeechApiKey,
 +  normalizeOpenAiVoiceBaseUrl,
 +  type ServerSettings,
++  type ServerSettingsPatch,
++  ProjectId,
 +} from "@t3tools/contracts";
 +import * as Schema from "effect/Schema";
++
++import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
++import { planScopedSettingsPatch } from "./scopedSettings";
 +
 +const validKey = Schema.is(CloudSpeechApiKey);
 +
@@ -978,6 +988,51 @@
 +    };
 +  }
 +  return { models: all, selected: models.get(settings.model)!, change };
++}
++export type LiveChange = (current: Calls) => NonNullable<ServerSettingsPatch["liveCalls"]>;
++
++// Compute edits against each target's own catalog and override entry.
++export function planLiveCalls(
++  scope: Parameters<typeof planScopedSettingsPatch>[0],
++  environments: Parameters<typeof planScopedSettingsPatch>[1],
++  change: LiveChange,
++) {
++  const plan = planScopedSettingsPatch(scope, environments, { liveCalls: {} });
++  return {
++    ...plan,
++    serverWrites: plan.serverWrites.map((write) => {
++      const projects = write.patch.projectSettingsOverrides;
++      if (!projects) return { ...write, patch: { liveCalls: change(write.previous.liveCalls) } };
++      const projectSettingsOverrides = { ...projects };
++      for (const id of Object.keys(projects)) {
++        const projectId = ProjectId.make(id);
++        const entry = projects[projectId];
++        const current = resolveProjectSettings(write.previous, projectId).settings.liveCalls;
++        projectSettingsOverrides[projectId] = {
++          ...entry,
++          liveCalls: { ...entry?.liveCalls, ...change(current) },
++        };
++      }
++      return { ...write, patch: { projectSettingsOverrides } };
++    }),
++  };
++}
++
++// Add a literal only at the RPC boundary, outside the scoped writer's cache.
++export function withLiveKey(
++  patch: ServerSettingsPatch,
++  apiKey: string | undefined,
++): ServerSettingsPatch {
++  if (!apiKey) return patch;
++  if (patch.liveCalls) return { liveCalls: { ...patch.liveCalls, apiKey } };
++  const projectSettingsOverrides = { ...patch.projectSettingsOverrides };
++  for (const id of Object.keys(projectSettingsOverrides)) {
++    const projectId = ProjectId.make(id);
++    const entry = projectSettingsOverrides[projectId];
++    if (entry?.liveCalls)
++      projectSettingsOverrides[projectId] = { ...entry, liveCalls: { ...entry.liveCalls, apiKey } };
++  }
++  return { projectSettingsOverrides };
 +}
 --- /dev/null
 +++ b/apps/web/src/components/settings/liveCallsSettings.test.ts
@@ -1164,3 +1219,2296 @@
 +  await expect(attachLiveCallMicrophone(peer, call.signal)).rejects.toThrow("closed");
 +  expect(track.stop).toHaveBeenCalledOnce();
 +});
+--- a/apps/web/src/components/settings/scopedSettings.ts
++++ b/apps/web/src/components/settings/scopedSettings.ts
+@@ -346,4 +346,9 @@
+               const next: Record<string, unknown> = { ...current };
+               for (const [key, value] of Object.entries<unknown>(serverPatch)) {
++                if (key === "liveCalls" && serverPatch.liveCalls) {
++                  // Never copy the environment's masked credential into a project override.
++                  next.liveCalls = { ...current.liveCalls, ...serverPatch.liveCalls };
++                  continue;
++                }
+                 if (key === "worktreeCleanup" && serverPatch.worktreeCleanup != null) {
+                   next[key] =
+--- a/apps/web/src/components/settings/scopedSettings.test.ts
++++ b/apps/web/src/components/settings/scopedSettings.test.ts
+@@ -31,4 +31,5 @@
+ } from "./scopedSettings";
+ import { resolveSettingsScope } from "./settingsScope";
++import { planLiveCalls, withLiveKey, callModelChoices } from "./liveCallsSettings";
+ import { useUpdateScopedSettings } from "./useScopedSettings";
+ 
+@@ -912,2 +913,65 @@
+   });
+ });
++
++describe("Live Calls settings scope", () => {
++  it("fans out to connected machines or just the selected machine", () => {
++    const patch = {
++      liveCalls: { enabled: true, baseUrl: "https://voice.test/v1", apiKey: "test-key" },
++    };
++    expect(
++      planScopedSettingsPatch(all, environments, patch).serverWrites.map((w) => w.environmentId),
++    ).toEqual([laptop.environmentId, server.environmentId]);
++    const single = planScopedSettingsPatch(named, environments, patch).serverWrites;
++    expect(single).toHaveLength(1);
++    expect(single[0]?.environmentId).toBe(server.environmentId);
++    expect(single[0]?.patch).toEqual(patch);
++  });
++  it("keeps model overrides sparse across project members and checkouts", () => {
++    const liveCalls = { model: "custom/live" };
++    const writes = planScopedSettingsPatch(project, environments, { liveCalls }).serverWrites;
++    expect(writes).toHaveLength(2);
++    expect(writes.find((w) => w.environmentId === server.environmentId)?.patch).toEqual({
++      projectSettingsOverrides: { [projectId]: { liveCalls } },
++    });
++    expect(writes.find((w) => w.environmentId === laptop.environmentId)?.patch).toEqual({
++      projectSettingsOverrides: { [laptopProjectId]: { liveCalls } },
++    });
++    expect(
++      planScopedSettingsPatch(checkout, environments, { liveCalls }).serverWrites,
++    ).toHaveLength(1);
++  });
++});
++
++it("scopes a new Live key to the requested checkout without copying other credentials", () => {
++  const baseUrl = "https://voice.test/v1";
++  const plan = planLiveCalls(project, [server], () => ({ enabled: true, baseUrl }));
++  expect(plan.serverWrites).toHaveLength(1);
++  const patch = plan.serverWrites[0]!.patch;
++  expect(withLiveKey(patch, "fixture")).toEqual({
++    projectSettingsOverrides: {
++      [projectId]: { liveCalls: { enabled: true, baseUrl, apiKey: "fixture" } },
++    },
++  });
++  expect(patch).toEqual({
++    projectSettingsOverrides: { [projectId]: { liveCalls: { enabled: true, baseUrl } } },
++  });
++});
++
++it("adds a shared custom model without replacing machine-specific models", () => {
++  const machines = ["Server", "Laptop"].map((id) =>
++    environment(id, {
++      settings: {
++        liveCalls: { ...DEFAULT_SERVER_SETTINGS.liveCalls, customModels: [{ id }] },
++      },
++    }),
++  );
++  const plan = planLiveCalls(all, machines, (current) =>
++    callModelChoices(current).change(undefined, { id: "shared" }),
++  );
++  expect(plan.serverWrites).toHaveLength(2);
++  for (const write of plan.serverWrites) {
++    expect(write.patch).toEqual({
++      liveCalls: { customModels: [{ id: write.environmentId }, { id: "shared" }] },
++    });
++  }
++});
+--- a/apps/web/src/components/settings/useScopedSettings.ts
++++ b/apps/web/src/components/settings/useScopedSettings.ts
+@@ -41,5 +41,5 @@
+ const readSettings = (environmentId: EnvironmentId) =>
+   readEnvironment(environmentId)?.serverConfig?.settings ?? null;
+-const writeScopedSettings = createScopedSettingsWriter(readSettings);
++export const writeScopedSettings = createScopedSettingsWriter(readSettings);
+ 
+ export function useScopedSettings<T = UnifiedSettings>(
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -364,6 +364,7 @@
+ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
+ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
+ import { resolveScrollToEndClearance } from "./composerFooterLayout";
++import { ThreadCallControls } from "../threadLive/ThreadCallControls";
+ import { ChatHeader } from "./chat/ChatHeader";
+ import { useSideChat } from "./chat/useSideChat";
+ import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
+@@ -4039,6 +4040,20 @@
+             {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
+             {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
+             <ChatHeader
++              callControls={
++                isServerThread &&
++                !isProviderSubagent &&
++                activeThreadShell?.archivedAt === null &&
++                !worktreeSetupBlocksSend &&
++                threadHandoffSendBlockReason(activeThreadShell, messages) === null ? (
++                  <ThreadCallControls
++                    key={JSON.stringify([activeThread.environmentId, activeThread.id])}
++                    environmentId={activeThread.environmentId}
++                    threadId={activeThread.id}
++                    projectId={activeThread.projectId}
++                  />
++                ) : null
++              }
+               activeThreadEnvironmentId={activeThread.environmentId}
+               activeThreadId={activeThread.id}
+               isServerThread={isServerThread}
+--- a/apps/web/src/components/chat/ChatHeader.tsx
++++ b/apps/web/src/components/chat/ChatHeader.tsx
+@@ -55,6 +55,7 @@
+ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+ 
+ interface ChatHeaderProps {
++  callControls?: React.ReactNode;
+   activeThreadEnvironmentId: EnvironmentId;
+   activeThreadId: ThreadId;
+   activeThreadTitle: string;
+@@ -81,6 +82,7 @@
+ }
+ 
+ export const ChatHeader = memo(function ChatHeader({
++  callControls,
+   activeThreadEnvironmentId,
+   activeThreadId,
+   activeThreadTitle,
+@@ -448,6 +450,7 @@
+           ) : null}
+         </WorkspaceBreadcrumbItem>
+       </WorkspaceBreadcrumb>
++      {callControls}
+       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+     </div>
+   );
+--- a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
+@@ -2443,3 +2443,79 @@
+     expect(row?.textContent).toContain("git status");
+   });
+ });
++
++it("renders Live call cards in a voice-only timeline across refreshes and scope changes", async () => {
++  const props = baseProps();
++  const threadId = ThreadId.make("voice-only");
++  const header = {
++    threadId,
++    voiceSessionId: "voice-session",
++    sessionOrdinal: 1,
++    state: "ended" as const,
++    liveModelId: "voice-model",
++    liveModelLabel: "Voice Model",
++    startedMs: 1_000,
++    startThreadSequence: 0,
++    leaseUntilMs: 0,
++    endedMs: 10_000,
++    endReason: null,
++    anchorSourceThreadId: null,
++    anchorItemId: null,
++    firstDelegatedMessageId: null,
++    turnCount: 0,
++    delegationCount: 0,
++  };
++  const rpc = {
++    history: vi.fn(async () => ({
++      _tag: "transcript" as const,
++      header,
++      turns: [
++        {
++          sessionSeq: 1,
++          role: "assistant" as const,
++          transcript: "Voice-only reply",
++          recordedMs: 3_000,
++          anchorItemId: null,
++        },
++      ],
++      nextBeforeSeq: null,
++    })),
++  };
++  const loadOlder = vi.fn();
++  const timeline = (revision: number) => (
++    <MessagesTimeline
++      {...props}
++      timelineEntries={[]}
++      liveHistory={{
++        scope: { rpc, threadId, revision },
++        sessions: [{ ...header, endedMs: header.endedMs + revision * 1_000 }],
++        loading: false,
++        failed: false,
++        cursor: 1,
++        loadOlder,
++      }}
++    />
++  );
++  await using screen = await renderElement(timeline(0));
++  await expect.element(screen.getByText("Voice Model · 9s")).toBeVisible();
++  expect(screen.getByText("No messages yet").elements()).toEqual([]);
++  await screen.getByRole("button", { name: "Load older calls" }).click();
++  expect(loadOlder).toHaveBeenCalledOnce();
++  expect(rpc.history).not.toHaveBeenCalled();
++  await screen.getByText("Live call", { exact: true }).click();
++  await expect.element(screen.getByText("Voice-only reply")).toBeVisible();
++
++  await screen.rerender(timeline(1));
++  await expect.element(screen.getByText("Voice Model · 10s")).toBeVisible();
++  await expect.element(screen.getByText("Voice-only reply")).toBeVisible();
++
++  await screen.rerender(
++    <MessagesTimeline
++      {...props}
++      routeThreadKey="environment-local:another-thread"
++      timelineEntries={[]}
++    />,
++  );
++  await expect.element(screen.getByText("No messages yet")).toBeVisible();
++  expect(screen.getByText("Voice Model · 10s").elements()).toEqual([]);
++});
+--- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
++++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+@@ -1,3 +1,4 @@
++import type { ThreadLiveSessionHeader } from "@t3tools/contracts";
+ import * as DateTime from "effect/DateTime";
+ import { msg, plural, part } from "gt-react";
+ import {
+@@ -568,6 +569,12 @@
+ }
+ 
+ type MessagesTimelineRowContent =
++  | {
++      kind: "live-call";
++      id: string;
++      createdAt: string;
++      header: ThreadLiveSessionHeader;
++    }
+   | {
+       kind: "worktree-setup";
+       id: string;
+@@ -3099,6 +3106,8 @@
+   if (a.kind !== b.kind || a.id !== b.id || a.continuesWorkLog !== b.continuesWorkLog) return false;
+ 
+   switch (a.kind) {
++    case "live-call":
++      return a.header === (b as typeof a).header;
+     case "working":
+       return (
+         a.createdAt === (b as typeof a).createdAt && a.compacting === (b as typeof a).compacting
+--- a/apps/web/src/components/chat/MessagesTimeline.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.tsx
+@@ -2,6 +2,12 @@
+ import { setReadAloudRevealer } from "../../speech/readAloudHighlight";
+ import { readAloudSourceAt } from "../../speech/readAloudHighlight";
+ import { toastReadAloudError } from "./ReadAloudButton";
++import {
++  ThreadLiveHistory,
++  ThreadLiveHistoryPagination,
++  type ThreadLiveHistoryState,
++} from "../../threadLive/ThreadLiveHistory";
++import { insertLiveHistoryRows } from "../../threadLive/liveHistoryRows";
+ import { T, useGT, useMessages, Var } from "gt-react";
+ import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
+ import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
+@@ -292,6 +298,7 @@
+ 
+   listRef: React.RefObject<LegendListRef | null>;
+   timelineEntries: ReadonlyArray<TimelineEntry>;
++  liveHistory?: ThreadLiveHistoryState;
+   latestRun: TimelineLatestRun | null;
+   /** The run the screen reader announcer follows; see announcedRun. */
+   announcedRun?: { readonly runId: RunId; readonly status: TimelineLatestRun["status"] } | null;
+@@ -426,6 +433,7 @@
+   awaitingRequestId = null,
+   listRef,
+   timelineEntries,
++  liveHistory,
+   findOpen = false,
+   findExpanded = false,
+   findQuery = "",
+@@ -756,7 +764,10 @@
+     toolCallVisibility,
+     revealedMessageId,
+   });
+-  const rows = useStableRows(rawRows, listIdentityKey);
++  const sessions = liveHistory?.sessions;
++  const visibleCallHeaders = new Map(sessions?.map((header) => [header.voiceSessionId, header]));
++  const rowsWithCalls = sessions?.length ? insertLiveHistoryRows(rawRows, sessions) : rawRows;
++  const rows = useStableRows(rowsWithCalls, listIdentityKey);
+   const readAloudSettings = useClientSettings((settings) => settings.readAloud);
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Lends the read-aloud player a way back to a reply that virtualization unmounted.
+   useEffect(
+@@ -833,6 +844,7 @@
+     !isWorking &&
+     parentThreadLink === null &&
+     historyControls === undefined &&
++    liveHistory?.cursor == null &&
+     footer === null;
+   const [listOpening, setListOpening] = useState<TimelineListOpening>(() =>
+     nextListOpening({ mounted: false }, !showsEmptyState, listIdentityKey),
+@@ -1140,7 +1152,7 @@
+         }
+       }
+     }
+-    const firstRow = rows[0];
++    const firstRow = rawRows[0];
+     const leadingItemId =
+       firstRow === undefined
+         ? null
+@@ -1185,7 +1197,7 @@
+   const historyHasMore = historyControls?.hasMoreHistory ?? false;
+   const historyLoading = historyControls?.loading ?? false;
+   const historyError = historyControls?.error ?? null;
+-  const firstHistoryRow = rows[0];
++  const firstHistoryRow = rawRows[0];
+   const historyLeadingItemId =
+     firstHistoryRow === undefined
+       ? null
+@@ -1457,6 +1469,7 @@
+       {parentThreadLink === null ? listHeaderLeadingContent : null}
+       {historyControls ? <TimelineHistoryControl {...historyControls} /> : null}
+       {parentThreadLink !== null ? listHeaderLeadingContent : null}
++      {liveHistory ? <ThreadLiveHistoryPagination history={liveHistory} /> : null}
+     </>
+   );
+ 
+@@ -1624,28 +1637,49 @@
+             />
+           ))
+       : null;
+-  const renderItem = ({ item }: { item: MessagesTimelineRow }) => (
+-    <TimelineRowCtx value={sharedState}>
+-      {gapControls(item.id)}
+-      <div
+-        className="messages-timeline-row-frame"
+-        onPlayCapture={(event) => onAudioPlaybackChange(item.id, event)}
+-        onPauseCapture={(event) => onAudioPlaybackChange(item.id, event)}
+-        onEndedCapture={(event) => onAudioPlaybackChange(item.id, event)}
+-      >
++  const renderItem = ({ item }: { item: MessagesTimelineRow }) => {
++    // LegendList can paint the previous row object while applying updated data.
++    const callHeader =
++      item.kind === "live-call" ? visibleCallHeaders.get(item.header.voiceSessionId) : undefined;
++    return (
++      <TimelineRowCtx value={sharedState}>
++        {gapControls(item.id)}
+         <div
+-          ref={observeLaneWidth}
+-          // An HTML preview can run wider than this lane, which stays the chat column's width.
+-          className={cn("chat-content-lane", item.kind !== "html-render" && "overflow-x-clip")}
+-          data-timeline-root="true"
++          className="messages-timeline-row-frame"
++          onPlayCapture={(event) => onAudioPlaybackChange(item.id, event)}
++          onPauseCapture={(event) => onAudioPlaybackChange(item.id, event)}
++          onEndedCapture={(event) => onAudioPlaybackChange(item.id, event)}
+         >
+-          <AudioPreviewUnmountContext value={onAudioUnmount}>
+-            <TimelineRowContent row={item} />
+-          </AudioPreviewUnmountContext>
++          <div
++            ref={observeLaneWidth}
++            // An HTML preview can run wider than this lane, which stays the chat column's width.
++            className={cn("chat-content-lane", item.kind !== "html-render" && "overflow-x-clip")}
++            data-timeline-root="true"
++          >
++            <AudioPreviewUnmountContext value={onAudioUnmount}>
++              {item.kind === "live-call" ? (
++                callHeader && liveHistory?.scope?.threadId === callHeader.threadId ? (
++                  <div
++                    data-timeline-row-id={item.id}
++                    data-timeline-row-kind={item.kind}
++                    className="pb-4"
++                  >
++                    <ThreadLiveHistory
++                      key={item.id}
++                      header={callHeader}
++                      scope={liveHistory.scope}
++                    />
++                  </div>
++                ) : null
++              ) : (
++                <TimelineRowContent row={item} />
++              )}
++            </AudioPreviewUnmountContext>
++          </div>
+         </div>
+-      </div>
+-    </TimelineRowCtx>
+-  );
++      </TimelineRowCtx>
++    );
++  };
+   const listExtraData = {
+     identity: listIdentityKey,
+     rowCount: rows.length,
+--- a/apps/web/src/components/chat/ThreadTimeline.tsx
++++ b/apps/web/src/components/chat/ThreadTimeline.tsx
+@@ -1,3 +1,4 @@
++import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+ import type { ScopedThreadRef } from "@t3tools/contracts";
+ import { type ComponentProps, useLayoutEffect } from "react";
+ import { useIncrementalTimelineEntries } from "../../hooks/useIncrementalTimelineEntries";
+@@ -9,6 +10,7 @@
+   resolveThreadSwitchTimeline,
+   timelineHasEphemeralPreviewUrls,
+ } from "../ChatView.logic";
++import { useThreadLiveHistory } from "../../threadLive/ThreadLiveHistory";
+ import { MessagesTimeline } from "./MessagesTimeline";
+ 
+ /**
+@@ -25,7 +27,7 @@
+   syncing,
+   detailLoading,
+   ...timelineProps
+-}: Omit<ComponentProps<typeof MessagesTimeline>, "timelineEntries"> & {
++}: Omit<ComponentProps<typeof MessagesTimeline>, "timelineEntries" | "liveHistory"> & {
+   /** Null until the thread's detail may load; see resolveThreadDetailRef. */
+   threadDetailRef: ScopedThreadRef | null;
+   entriesInput: Omit<TimelineEntriesInput, "visibleTurnItems">;
+@@ -35,6 +37,14 @@
+   syncing: boolean;
+   detailLoading: boolean;
+ }) {
++  const displayedThreadKey = timelineProps.displayThreadKey ?? timelineProps.routeThreadKey;
++  const liveHistory = useThreadLiveHistory(
++    draftEntries === null &&
++      threadDetailRef !== null &&
++      scopedThreadKey(threadDetailRef) === displayedThreadKey
++      ? threadDetailRef
++      : null,
++  );
+   const visibleTurnItems = useTimelineVisibleTurnItems(threadDetailRef);
+   const remembered = peekRememberedThreadTimeline<ReadonlyArray<TimelineEntry>>(activeThreadKey);
+   const serverEntries = useIncrementalTimelineEntries(
+@@ -60,6 +70,11 @@
+     rememberReadyThreadTimeline({ threadKey: activeThreadKey, entries });
+   }, [activeThreadKey, detailLoading, entries]);
+   return (
+-    <MessagesTimeline {...timelineProps} syncing={syncing} timelineEntries={displayedEntries} />
++    <MessagesTimeline
++      {...timelineProps}
++      syncing={syncing}
++      timelineEntries={displayedEntries}
++      liveHistory={liveHistory}
++    />
+   );
+ }
+--- /dev/null
++++ b/apps/web/src/threadLive/ThreadCallControls.browser.test.tsx
+@@ -0,0 +1,71 @@
++import { ThreadId, type ThreadLiveStatus } from "@t3tools/contracts";
++import { expect, it, vi } from "vite-plus/test";
++import { render } from "../../test/render";
++import { CallButtons } from "./ThreadCallControls";
++import type { LiveRpc } from "./rpc";
++
++it("calls the current thread over an audio-only peer and releases the mic on hangup", async () => {
++  const audio = new AudioContext();
++  const stream = audio.createMediaStreamDestination().stream;
++  const mic = stream.getAudioTracks()[0]!;
++  const remote = new RTCPeerConnection();
++  const request = vi.spyOn(navigator.mediaDevices, "getUserMedia").mockResolvedValue(stream);
++  const threadId = ThreadId.make("existing");
++  const key = { threadId, voiceSessionId: "call" };
++  const status: ThreadLiveStatus = {
++    ...key,
++    state: "active",
++    leaseUntilMs: 35000,
++    endedMs: null,
++    endReason: null,
++  };
++  const rpc: LiveRpc = {
++    start: async (input) => {
++      expect(input.threadId).toBe(threadId);
++      expect(input.offerSdp).toContain("m=audio");
++      expect(input.offerSdp).not.toContain("m=application");
++      await remote.setRemoteDescription({ type: "offer", sdp: input.offerSdp });
++      remote.addTrack(audio.createMediaStreamDestination().stream.getAudioTracks()[0]!);
++      await remote.setLocalDescription(await remote.createAnswer());
++      if (remote.iceGatheringState !== "complete")
++        await new Promise<void>((resolve) => {
++          remote.onicegatheringstatechange = () => {
++            if (remote.iceGatheringState === "complete") resolve();
++          };
++        });
++      return {
++        state: "awaiting_peer",
++        voiceSessionId: key.voiceSessionId,
++        connectDeadline: 30000,
++        answerSdp: remote.localDescription!.sdp,
++      };
++    },
++    connected: vi.fn(async () => status),
++    heartbeat: async () => status,
++    end: vi.fn(async () => status),
++    history: vi.fn(),
++    subscribe: (_, emit) => {
++      emit({ _tag: "caption", caption: { role: "assistant", text: "Continuing this task" } });
++      return () => {};
++    },
++  };
++  try {
++    await using screen = await render(<CallButtons threadId={threadId} rpc={rpc} />);
++    await screen.getByRole("button", { name: "Start live call" }).click();
++    await expect.element(screen.getByText("Continuing this task", { exact: false })).toBeVisible();
++    expect(rpc.connected).toHaveBeenCalledExactlyOnceWith(key);
++    await screen.getByRole("button", { name: "Mute microphone" }).click();
++    expect(mic.enabled).toBe(false);
++    await screen.getByRole("button", { name: "Unmute microphone" }).click();
++    expect(mic.enabled).toBe(true);
++    await screen.getByRole("button", { name: "End call" }).click();
++    expect(mic.readyState).toBe("ended");
++    expect(rpc.end).toHaveBeenCalledExactlyOnceWith(key);
++    await expect.element(screen.getByRole("button", { name: "Start live call" })).toBeVisible();
++  } finally {
++    request.mockRestore();
++    remote.close();
++    mic.stop();
++    await audio.close();
++  }
++});
+--- /dev/null
++++ b/apps/web/src/threadLive/ThreadCallControls.tsx
+@@ -0,0 +1,203 @@
++import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
++import { useAtomValue } from "@effect/atom-react";
++import type { EnvironmentId, ProjectId, ThreadId, ThreadLiveCaption } from "@t3tools/contracts";
++import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
++import { useGT } from "gt-react";
++import {
++  AudioLinesIcon,
++  LoaderCircleIcon,
++  MicIcon,
++  MicOffIcon,
++  PhoneIcon,
++  PhoneOffIcon,
++} from "lucide-react";
++import { useEffect, useRef, useState } from "react";
++import { toastManager } from "../components/ui/toast";
++import { serverEnvironment } from "../state/server";
++import { useEnvironmentSessionId } from "../state/session";
++import { startLiveCall } from "./liveCall";
++import { useLiveRpc, type LiveRpc } from "./rpc";
++
++export function ThreadCallControls({
++  environmentId,
++  projectId,
++  threadId,
++}: {
++  environmentId: EnvironmentId;
++  projectId: ProjectId | null;
++  threadId: ThreadId;
++}) {
++  const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
++  const enabled =
++    settings && resolveProjectSettings(settings, projectId).settings.liveCalls.enabled;
++  const rpc = useLiveRpc(enabled ? environmentId : null);
++  const owner = useEnvironmentSessionId(environmentId);
++  return rpc && owner ? (
++    <CallButtons
++      key={JSON.stringify([environmentId, threadId, owner])}
++      rpc={rpc}
++      threadId={threadId}
++    />
++  ) : null;
++}
++
++const iconButton =
++  "inline-flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-accent focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-ring";
++
++export function CallButtons({ rpc, threadId }: { rpc: LiveRpc; threadId: ThreadId }) {
++  const gt = useGT();
++  const [phase, setPhase] = useState<"connecting" | "active" | "reconnecting" | null>(null);
++  const [caption, setCaption] = useState<ThreadLiveCaption | null>(null);
++  const [muted, setMuted] = useState(false);
++  const current = useRef<AbortController | null>(null);
++  const handle = useRef<Awaited<ReturnType<typeof startLiveCall>> | null>(null);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Release the peer and microphone when leaving this thread or owner.
++  useEffect(
++    () => () => {
++      current.current?.abort();
++    },
++    [],
++  );
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Dismiss the caption after a pause in speech.
++  useEffect(() => {
++    if (!caption) return;
++    const timer = setTimeout(() => setCaption(null), 6000);
++    return () => clearTimeout(timer);
++  }, [caption]);
++
++  function end() {
++    current.current?.abort();
++    current.current = null;
++    handle.current = null;
++    setPhase(null);
++    setCaption(null);
++    setMuted(false);
++  }
++
++  function start() {
++    if (current.current) return;
++    const controller = new AbortController();
++    current.current = controller;
++    const { signal } = controller;
++    function finish(error?: unknown) {
++      if (signal.aborted) return;
++      end();
++      if (error)
++        toastManager.add({
++          type: "error",
++          title: gt`Live call failed`,
++          description:
++            error instanceof DOMException
++              ? gt`Check microphone access and your audio connection.`
++              : error instanceof Error
++                ? error.message
++                : gt`Could not start the call.`,
++        });
++    }
++    void startLiveCall({
++      threadId,
++      rpc,
++      signal,
++      onState: (state) => {
++        if (!signal.aborted) setPhase(state);
++      },
++      onEnd: finish,
++      onEvent: (event) => {
++        if (signal.aborted) return;
++        if (event._tag === "snapshot") setCaption(event.captions.at(-1) ?? null);
++        if (event._tag === "caption" && event.caption.text) setCaption(event.caption);
++        if (event._tag === "turn")
++          setCaption({ role: event.turn.role, text: event.turn.transcript });
++      },
++    }).then((call) => {
++      if (!signal.aborted) handle.current = call;
++    }, finish);
++  }
++
++  const label =
++    phase === "connecting"
++      ? gt`Connecting…`
++      : phase === "reconnecting"
++        ? gt`Reconnecting…`
++        : gt`Live call`;
++  const muteLabel = muted ? gt`Unmute microphone` : gt`Mute microphone`;
++  const startLabel = gt`Start live call`;
++  const stopLabel = gt`End call`;
++  return (
++    <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
++      {phase === null ? (
++        <SharedTooltipTrigger
++          label={startLabel}
++          render={
++            <button
++              type="button"
++              className={iconButton}
++
++              aria-label={startLabel}
++              onClick={start}
++            >
++              <PhoneIcon className="size-4" aria-hidden />
++            </button>
++          }
++        />
++      ) : (
++        <>
++          <span role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground">
++            {phase === "active" ? (
++              <AudioLinesIcon className="size-4 text-success" aria-hidden />
++            ) : (
++              <LoaderCircleIcon className="size-4 animate-spin" aria-hidden />
++            )}
++            <span className="max-sm:sr-only">{label}</span>
++          </span>
++          {phase !== "connecting" && (
++            <SharedTooltipTrigger
++              label={muteLabel}
++              render={
++                <button
++                  type="button"
++                  className={iconButton}
++
++                  aria-label={muteLabel}
++                  onClick={() => {
++                    handle.current?.setMuted(!muted);
++                    setMuted(!muted);
++                  }}
++                >
++                  {muted ? (
++                    <MicOffIcon className="size-4 text-destructive" aria-hidden />
++                  ) : (
++                    <MicIcon className="size-4" aria-hidden />
++                  )}
++                </button>
++              }
++            />
++          )}
++          <SharedTooltipTrigger
++            label={stopLabel}
++            render={
++              <button
++                type="button"
++                className="inline-flex size-8 items-center justify-center rounded-full bg-destructive text-white hover:bg-destructive/90"
++
++                aria-label={stopLabel}
++                onClick={end}
++              >
++                <PhoneOffIcon className="size-4" aria-hidden />
++              </button>
++            }
++          />
++          {caption?.text && (
++            <div className="pointer-events-none absolute inset-x-3 top-full z-30 mx-auto w-fit max-w-[90%] rounded-xl border bg-popover px-3 py-2 text-sm text-popover-foreground shadow-sm">
++              <p dir="auto" className="line-clamp-2 break-words">
++                <strong>{caption.role === "user" ? gt`You` : gt`Assistant`}</strong>{" "}
++                {caption.text.slice(-240)}
++              </p>
++            </div>
++          )}
++        </>
++      )}
++    </div>
++  );
++}
+--- /dev/null
++++ b/apps/web/src/threadLive/ThreadLiveHistory.browser.test.tsx
+@@ -0,0 +1,189 @@
++import {
++  ThreadId,
++  type ThreadLiveHistoryInput,
++  type ThreadLiveHistoryResult,
++  type ThreadLiveSessionHeader,
++} from "@t3tools/contracts";
++import { expect, it, vi } from "vite-plus/test";
++import { render } from "../../test/render";
++import {
++  ThreadLiveHistory,
++  ThreadLiveHistoryPagination,
++  useThreadLiveSessionPages,
++  type LiveHistoryScope,
++} from "./ThreadLiveHistory";
++
++const threadId = ThreadId.make("voice-thread");
++const header: ThreadLiveSessionHeader = {
++  threadId,
++  voiceSessionId: "voice-call",
++  sessionOrdinal: 1,
++  state: "ended",
++  startedMs: 1_000,
++  startThreadSequence: 0,
++  anchorSourceThreadId: null,
++  anchorItemId: null,
++  firstDelegatedMessageId: null,
++  liveModelId: "voice-model",
++  liveModelLabel: "Voice Model",
++  leaseUntilMs: 0,
++  endedMs: 13_000,
++  endReason: null,
++  turnCount: 2,
++  delegationCount: 0,
++};
++
++it("renders read-only call metadata and pages the accessible transcript on demand", async () => {
++  const history = vi.fn(
++    async (input: ThreadLiveHistoryInput): Promise<ThreadLiveHistoryResult> => ({
++      _tag: "transcript",
++      header,
++      nextBeforeSeq: input.beforeSeq === undefined ? 2 : null,
++      turns:
++        input.beforeSeq === undefined
++          ? [
++              {
++                sessionSeq: 2,
++                role: "assistant",
++                transcript: "Hello",
++                recordedMs: 3_000,
++                anchorItemId: null,
++              },
++            ]
++          : [
++              {
++                sessionSeq: 1,
++                role: "user",
++                transcript: "Hi there",
++                recordedMs: 2_000,
++                anchorItemId: null,
++              },
++            ],
++    }),
++  );
++  await using screen = await render(
++    <ThreadLiveHistory header={header} scope={{ rpc: { history }, threadId, revision: 0 }} />,
++  );
++
++  const summary = screen.getByText("Live call", { exact: true });
++  await expect.element(screen.getByText("Voice Model · 12s")).toBeVisible();
++  expect(history).not.toHaveBeenCalled();
++  await summary.click();
++  const transcript = screen.getByRole("region", { name: "Call transcript" });
++  await expect.element(transcript.getByText("Assistant", { exact: true })).toBeVisible();
++  await transcript.getByRole("button", { name: "Load earlier transcript" }).click();
++  await expect.element(transcript.getByText("You", { exact: true })).toBeVisible();
++  expect(
++    transcript
++      .getByRole("listitem")
++      .elements()
++      .map((item) => item.textContent),
++  ).toEqual(["YouHi there", "AssistantHello"]);
++  expect(history.mock.calls.map(([input]) => input)).toEqual([
++    { threadId, voiceSessionId: header.voiceSessionId },
++    { threadId, voiceSessionId: header.voiceSessionId, beforeSeq: 2 },
++  ]);
++});
++
++it("keeps an expanded transcript and loaded pages across a revision", async () => {
++  const turn = (sessionSeq: number, transcript: string) => ({
++    sessionSeq,
++    transcript,
++    role: "assistant" as const,
++    recordedMs: 3_000,
++    anchorItemId: null,
++  });
++  let newest = turn(2, "Second turn");
++  const rpc = {
++    history: vi.fn(async (input: ThreadLiveHistoryInput): Promise<ThreadLiveHistoryResult> => ({
++      _tag: "transcript",
++      header,
++      nextBeforeSeq: input.beforeSeq === undefined ? newest.sessionSeq : null,
++      turns:
++        input.beforeSeq === undefined
++          ? [newest]
++          : input.beforeSeq === 3
++            ? [turn(2, "Second turn")]
++            : [turn(1, "First turn")],
++    })),
++  };
++  const card = (revision: number) => (
++    <ThreadLiveHistory header={header} scope={{ rpc, threadId, revision }} />
++  );
++  await using screen = await render(card(0));
++  await screen.getByText("Live call", { exact: true }).click();
++  await screen.getByRole("button", { name: "Load earlier transcript" }).click();
++  await expect.element(screen.getByText("First turn")).toBeVisible();
++
++  newest = turn(3, "Final turn");
++  await screen.rerender(card(1));
++  await expect.element(screen.getByText("First turn")).toBeVisible();
++  await expect.element(screen.getByText("Final turn")).toBeVisible();
++  expect(
++    screen
++      .getByRole("listitem")
++      .elements()
++      .map((item) => item.textContent),
++  ).toEqual(["AssistantFirst turn", "AssistantSecond turn", "AssistantFinal turn"]);
++  expect(screen.getByRole("button", { name: "Load earlier transcript" }).elements()).toEqual([]);
++});
++
++it("retries a transient initial failure, retains older calls, and clears on owner change", async () => {
++  const call = (sessionOrdinal: number, liveModelLabel: string) => ({
++    ...header,
++    sessionOrdinal,
++    voiceSessionId: String(sessionOrdinal),
++    liveModelLabel,
++  });
++  let calls = [call(2, "Second call")];
++  const history = vi.fn(async (input: ThreadLiveHistoryInput): Promise<ThreadLiveHistoryResult> => {
++    if (history.mock.calls.length === 1) throw new Error("Temporary disconnect");
++    return {
++      _tag: "sessions",
++      sessions: input.beforeSeq === undefined ? calls : [call(1, "First call")],
++      nextBeforeSeq: input.beforeSeq === undefined ? 2 : null,
++    };
++  });
++  function Timeline({ scope }: { scope: LiveHistoryScope }) {
++    const state = useThreadLiveSessionPages(scope);
++    return (
++      <>
++        <ThreadLiveHistoryPagination history={state} />
++        {state.sessions.map(
++          (session) =>
++            state.scope && (
++              <ThreadLiveHistory
++                key={session.voiceSessionId}
++                header={session}
++                scope={state.scope}
++              />
++            ),
++        )}
++      </>
++    );
++  }
++  const rpc = { history };
++  const older = Promise.withResolvers<ThreadLiveHistoryResult>();
++  await using screen = await render(<Timeline scope={{ rpc, threadId, revision: 0 }} />);
++  await expect.element(screen.getByText("Second call · 12s")).toBeVisible();
++  expect(history).toHaveBeenCalledTimes(2);
++  history.mockImplementationOnce(() => older.promise);
++  await screen.getByRole("button", { name: "Load older calls" }).click();
++
++  calls = [call(3, "Third call"), call(2, "Second call")];
++  await screen.rerender(<Timeline scope={{ rpc, threadId, revision: 1 }} />);
++  older.resolve({ _tag: "sessions", sessions: [call(1, "First call")], nextBeforeSeq: null });
++  await expect.element(screen.getByText("First call · 12s")).toBeVisible();
++  await expect.element(screen.getByText("Third call · 12s")).toBeVisible();
++
++  const otherOwnerHistory = vi.fn(async (): Promise<ThreadLiveHistoryResult> => ({
++    _tag: "sessions",
++    sessions: [],
++    nextBeforeSeq: null,
++  }));
++  await screen.rerender(
++    <Timeline scope={{ rpc: { history: otherOwnerHistory }, threadId, revision: 1 }} />,
++  );
++  expect(screen.getByText("First call · 12s").elements()).toEqual([]);
++  expect(screen.getByText("Third call · 12s").elements()).toEqual([]);
++});
+--- /dev/null
++++ b/apps/web/src/threadLive/ThreadLiveHistory.tsx
+@@ -0,0 +1,295 @@
++import {
++  EnvironmentId,
++  ThreadId,
++  type ScopedThreadRef,
++  type ThreadLiveSessionHeader,
++  type ThreadLiveTranscriptTurn,
++} from "@t3tools/contracts";
++import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
++import { msg, T, useMessages } from "gt-react";
++import { useEffect, useState } from "react";
++import { useLiveHistoryRevision, useLiveRpc, type LiveRpc } from "./rpc";
++
++export interface LiveHistoryScope {
++  readonly rpc: Pick<LiveRpc, "history">;
++  readonly threadId: ThreadId;
++  readonly revision: number;
++}
++
++const inactiveEnvironment = EnvironmentId.make("inactive-live-history");
++const inactiveThread = ThreadId.make("inactive-live-history");
++const emptyPages = { items: [], cursor: null, loading: false, failed: false } as const;
++
++type HistoryPage = {
++  readonly items: readonly (ThreadLiveSessionHeader | ThreadLiveTranscriptTurn)[];
++  readonly cursor: number | null;
++};
++
++async function fetchPage(
++  scope: LiveHistoryScope,
++  voiceSessionId: string | null,
++  beforeSeq: number | undefined,
++): Promise<HistoryPage> {
++  const result = await scope.rpc.history({
++    threadId: scope.threadId,
++    ...(voiceSessionId === null ? {} : { voiceSessionId }),
++    ...(beforeSeq === undefined ? {} : { beforeSeq }),
++  });
++  const cursor =
++    beforeSeq !== undefined && result.nextBeforeSeq !== null && result.nextBeforeSeq >= beforeSeq
++      ? null
++      : result.nextBeforeSeq;
++  if (voiceSessionId === null && result._tag === "sessions") {
++    return {
++      items: result.sessions.filter((header) => header.threadId === scope.threadId),
++      cursor,
++    };
++  }
++  if (
++    result._tag === "transcript" &&
++    result.header.threadId === scope.threadId &&
++    result.header.voiceSessionId === voiceSessionId
++  ) {
++    return { items: result.turns, cursor };
++  }
++  throw new Error("Unexpected Live history response");
++}
++
++function historySequence(item: HistoryPage["items"][number]): number {
++  return "sessionOrdinal" in item ? item.sessionOrdinal : item.sessionSeq;
++}
++
++function mergeHistoryItems(current: HistoryPage["items"], incoming: HistoryPage["items"]) {
++  const items = new Map(current.map((item) => [historySequence(item), item]));
++  for (const item of incoming) items.set(historySequence(item), item);
++  return [...items.values()].sort((a, b) => historySequence(b) - historySequence(a));
++}
++
++async function fetchHistoryUpdate(
++  scope: LiveHistoryScope,
++  voiceSessionId: string | null,
++  beforeSeq: number | undefined,
++  previousHead: number | undefined,
++  isCurrent: () => boolean,
++): Promise<HistoryPage> {
++  const first = await fetchPage(scope, voiceSessionId, beforeSeq);
++  if (previousHead === undefined || beforeSeq !== undefined) return first;
++  // If history grew by more than a page, fill the gap before joining the loaded window.
++  const items = [...first.items];
++  let cursor = first.cursor;
++  while (isCurrent() && cursor !== null && cursor > previousHead) {
++    const next = await fetchPage(scope, voiceSessionId, cursor);
++    items.push(...next.items);
++    cursor = next.cursor;
++  }
++  return { items, cursor };
++}
++
++interface HistoryRequest {
++  readonly scope: LiveHistoryScope | null;
++  readonly voiceSessionId: string | null;
++  readonly beforeSeq?: number;
++  readonly previousHead?: number;
++}
++
++function useHistoryPages(scope: LiveHistoryScope | null, voiceSessionId: string | null) {
++  const [request, setRequest] = useState<HistoryRequest>({ scope, voiceSessionId });
++  const [page, setPage] = useState<HistoryPage & { failed: boolean }>(emptyPages);
++  const [completed, setCompleted] = useState<HistoryRequest | null>(null);
++  const matchesScope =
++    request.scope?.rpc === scope?.rpc &&
++    request.scope?.threadId === scope?.threadId &&
++    request.voiceSessionId === voiceSessionId;
++  if (!matchesScope) {
++    setRequest({ scope, voiceSessionId });
++    setPage(emptyPages);
++    setCompleted(null);
++  } else if (completed === request && request.scope?.revision !== scope?.revision) {
++    // Finish the current page before refreshing the head, even during rapid voice turns.
++    const newest = page.items[0];
++    setRequest({
++      scope,
++      voiceSessionId,
++      ...(newest === undefined ? {} : { previousHead: historySequence(newest) }),
++    });
++  }
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Reads owner-scoped RPC pages and drops replies after changing requests.
++  useEffect(() => {
++    const { scope, voiceSessionId, beforeSeq, previousHead } = request;
++    if (scope === null) return;
++    let current = true;
++    let retryTimer: ReturnType<typeof setTimeout> | undefined;
++    const run = (retry: boolean) => {
++      void fetchHistoryUpdate(scope, voiceSessionId, beforeSeq, previousHead, () => current).then(
++        (next) => {
++          if (!current) return;
++          setPage((previous) => ({
++            items: mergeHistoryItems(previous.items, next.items),
++            cursor: previousHead === undefined ? next.cursor : previous.cursor,
++            failed: false,
++          }));
++          setCompleted(request);
++        },
++        () => {
++          if (!current) return;
++          // Older servers and transient RPC failures are both sanitized by the RPC adapter.
++          // Retry the newest page once without adding an error to the conversation.
++          if (retry) {
++            retryTimer = setTimeout(() => run(false), 750);
++            return;
++          }
++          if (previousHead === undefined || beforeSeq !== undefined) {
++            setPage((previous) => ({ ...previous, failed: true }));
++          }
++          setCompleted(request);
++        },
++      );
++    };
++    run(beforeSeq === undefined);
++    return () => {
++      current = false;
++      clearTimeout(retryTimer);
++    };
++  }, [request]);
++  const visible = matchesScope && scope !== null ? page : emptyPages;
++  const loading = scope !== null && completed !== request;
++  return {
++    ...visible,
++    loading,
++    loadOlder: () => {
++      if (loading || visible.cursor === null) return;
++      setRequest({ scope, voiceSessionId, beforeSeq: visible.cursor });
++    },
++  };
++}
++
++export function useThreadLiveHistory(thread: ScopedThreadRef | null) {
++  const environmentId = thread?.environmentId ?? null;
++  const rpc = useLiveRpc(environmentId);
++  const threadId = thread?.threadId ?? inactiveThread;
++  const revision = useLiveHistoryRevision(environmentId ?? inactiveEnvironment, threadId);
++  const scope: LiveHistoryScope | null =
++    rpc !== null && environmentId !== null ? { rpc, threadId, revision } : null;
++  return useThreadLiveSessionPages(scope);
++}
++
++export function useThreadLiveSessionPages(scope: LiveHistoryScope | null) {
++  const { items, ...pagination } = useHistoryPages(scope, null);
++  return { scope, sessions: items as readonly ThreadLiveSessionHeader[], ...pagination };
++}
++
++export type ThreadLiveHistoryState = ReturnType<typeof useThreadLiveHistory>;
++
++export function ThreadLiveHistoryPagination({ history }: { history: ThreadLiveHistoryState }) {
++  if (history.cursor === null) return null;
++  return (
++    <div className="messages-timeline-row-frame">
++      <div className="chat-content-lane py-2 text-sm">
++        <button
++          type="button"
++          className="underline"
++          disabled={history.loading}
++          onClick={history.loadOlder}
++        >
++          {history.loading ? (
++            <T>Loading calls…</T>
++          ) : history.failed ? (
++            <T>Retry loading older calls</T>
++          ) : (
++            <T>Load older calls</T>
++          )}
++        </button>
++      </div>
++    </div>
++  );
++}
++
++export function ThreadLiveHistory({
++  header,
++  scope,
++}: {
++  header: ThreadLiveSessionHeader;
++  scope: LiveHistoryScope;
++}) {
++  const [expanded, setExpanded] = useState(false);
++  const m = useMessages();
++  return (
++    <details
++      className="rounded-lg border border-border px-3 py-2 text-sm"
++      onToggle={(event) => setExpanded(event.currentTarget.open)}
++    >
++      <summary className="cursor-pointer break-words">
++        <span className="font-medium">
++          <T>Live call</T>
++        </span>
++        <span className="ms-2 text-muted-foreground">
++          {header.liveModelLabel ?? header.liveModelId}
++          {" · "}
++          {header.endedMs === null ? (
++            <T>In progress</T>
++          ) : (
++            formatDuration(Math.max(0, header.endedMs - header.startedMs), m)
++          )}
++        </span>
++      </summary>
++      {expanded ? <CallTranscript scope={scope} voiceSessionId={header.voiceSessionId} /> : null}
++    </details>
++  );
++}
++
++function CallTranscript({
++  scope,
++  voiceSessionId,
++}: {
++  scope: LiveHistoryScope;
++  voiceSessionId: string;
++}) {
++  const m = useMessages();
++  const page = useHistoryPages(scope, voiceSessionId);
++  const bySeq = new Map(
++    (page.items as readonly ThreadLiveTranscriptTurn[]).map((turn) => [turn.sessionSeq, turn]),
++  );
++  const turns = [...bySeq.values()].sort((a, b) => a.sessionSeq - b.sessionSeq);
++  return (
++    <section aria-label={m(msg("Call transcript"))} className="mt-3 space-y-2">
++      {page.cursor !== null ? (
++        <button
++          type="button"
++          className="underline"
++          disabled={page.loading}
++          onClick={page.loadOlder}
++        >
++          <T>Load earlier transcript</T>
++        </button>
++      ) : null}
++      {turns.length > 0 ? (
++        <ol className="space-y-2">
++          {turns.map((turn) => (
++            <li key={turn.sessionSeq}>
++              <span className="font-medium">
++                {turn.role === "user" ? <T>You</T> : <T>Assistant</T>}
++              </span>
++              <p className="whitespace-pre-wrap break-words">{turn.transcript}</p>
++            </li>
++          ))}
++        </ol>
++      ) : null}
++      {page.loading ? (
++        <p role="status">
++          <T>Loading transcript…</T>
++        </p>
++      ) : null}
++      {!page.loading && page.failed ? (
++        <p role="status">
++          <T>The transcript could not be loaded.</T>
++        </p>
++      ) : null}
++      {!page.loading && !page.failed && turns.length === 0 ? (
++        <p>
++          <T>No transcript was recorded.</T>
++        </p>
++      ) : null}
++    </section>
++  );
++}
+--- /dev/null
++++ b/apps/web/src/threadLive/liveCall.test.ts
+@@ -0,0 +1,373 @@
++import {
++  ThreadId,
++  type ThreadLiveEvent,
++  type ThreadLiveSessionInput,
++  type ThreadLiveStartResult,
++  type ThreadLiveStatus,
++} from "@t3tools/contracts";
++import { afterEach, expect, it, vi } from "vite-plus/test";
++
++import type { attachLiveCallMicrophone } from "../speech/liveCallMicrophone";
++import { startLiveCall } from "./liveCall";
++import type { LiveRpc } from "./rpc";
++
++class Peer extends EventTarget {
++  connectionState: RTCPeerConnectionState = "new";
++  iceGatheringState: RTCIceGatheringState = "gathering";
++  localDescription = { sdp: "offer with ICE candidates" };
++  createOffer = vi.fn(async () => ({ type: "offer", sdp: "initial offer" }));
++  setLocalDescription = vi.fn(async () => {});
++  setRemoteDescription = vi.fn(async () => {});
++  close = vi.fn();
++
++  gather() {
++    this.iceGatheringState = "complete";
++    this.dispatchEvent(new Event("icegatheringstatechange"));
++  }
++
++  change(state: RTCPeerConnectionState) {
++    this.connectionState = state;
++    this.dispatchEvent(new Event("connectionstatechange"));
++  }
++}
++
++function setup() {
++  vi.useFakeTimers({ now: 1_000 });
++  const controller = new AbortController();
++  const page = new EventTarget();
++  const peer = new Peer();
++  const stream = { addTrack: vi.fn() };
++  const audio = { srcObject: null, play: vi.fn(async () => {}), pause: vi.fn() };
++  vi.stubGlobal("window", page);
++  vi.stubGlobal("RTCPeerConnection", function () {
++    return peer;
++  });
++  vi.stubGlobal("MediaStream", function () {
++    return stream;
++  });
++  vi.stubGlobal("Audio", function () {
++    return audio;
++  });
++  const microphone = { enabled: true, stop: vi.fn() };
++  const attach: typeof attachLiveCallMicrophone = async (_, signal) => {
++    signal.addEventListener("abort", microphone.stop, { once: true });
++    return microphone as unknown as MediaStreamTrack;
++  };
++
++  const threadId = ThreadId.make("thread");
++  const input = { threadId, voiceSessionId: "session" };
++  const status: ThreadLiveStatus = {
++    ...input,
++    state: "active",
++    leaseUntilMs: 1_000 + 35_000,
++    endedMs: null,
++    endReason: null,
++  };
++  const answer: ThreadLiveStartResult = {
++    state: "awaiting_peer",
++    voiceSessionId: input.voiceSessionId,
++    answerSdp: "answer",
++    connectDeadline: 1_000 + 20_000,
++  };
++  const onState = vi.fn();
++  const onEnd = vi.fn();
++  const onEvent = vi.fn();
++  const subscriptions: Array<{
++    emit: (event: ThreadLiveEvent) => void;
++    close: () => void;
++    dispose: ReturnType<typeof vi.fn>;
++  }> = [];
++  const rpc = {
++    start: vi.fn<LiveRpc["start"]>().mockResolvedValue(answer),
++    connected: vi.fn<LiveRpc["connected"]>().mockResolvedValue(status),
++    heartbeat: vi.fn<LiveRpc["heartbeat"]>().mockResolvedValue(status),
++    end: vi.fn<LiveRpc["end"]>().mockResolvedValue({ ...status, state: "ended" }),
++    history: vi.fn<LiveRpc["history"]>(),
++    subscribe: vi.fn<LiveRpc["subscribe"]>((_, emit, close) => {
++      const dispose = vi.fn();
++      subscriptions.push({ emit, close, dispose });
++      return dispose;
++    }),
++  };
++  const start = () =>
++    startLiveCall({ rpc, threadId, signal: controller.signal, onState, onEvent, onEnd }, attach);
++  const connect = async () => {
++    const call = start();
++    peer.gather();
++    await flush();
++    peer.change("connected");
++    const handle = await call;
++    subscriptions[0]?.emit(turn(1));
++    return handle;
++  };
++  return {
++    controller,
++    page,
++    peer,
++    stream,
++    audio,
++    microphone,
++    input,
++    answer,
++    onState,
++    onEnd,
++    onEvent,
++    subscriptions,
++    rpc,
++    start,
++    connect,
++  };
++}
++
++const flush = () => vi.advanceTimersByTimeAsync(0);
++const turn = (sessionSeq: number): ThreadLiveEvent => ({
++  _tag: "turn",
++  turn: { sessionSeq, role: "assistant", transcript: "hello", anchorItemId: null, recordedMs: 1 },
++});
++
++function sessionEvent(
++  input: ThreadLiveSessionInput,
++  state: "closing" | "ended" | "failed",
++  turnCount: number,
++  tag: "status" | "snapshot" = "status",
++): ThreadLiveEvent {
++  const header = {
++    ...input,
++    state,
++    turnCount,
++    leaseUntilMs: 1_000,
++    endedMs: state === "closing" ? null : 1_000,
++    endReason: state === "failed" ? "provider_closed" : "ended",
++    sessionOrdinal: 1,
++    liveModelId: "model",
++    startedMs: 0,
++    startThreadSequence: 0,
++    anchorSourceThreadId: null,
++    anchorItemId: null,
++    firstDelegatedMessageId: null,
++    delegationCount: 0,
++  };
++  return tag === "status" ? { _tag: "status", header } : { _tag: "snapshot", header, captions: [] };
++}
++
++afterEach(() => {
++  vi.unstubAllGlobals();
++  vi.useRealTimers();
++  vi.clearAllMocks();
++});
++
++it("uses the gathered offer, confirms the connected peer, plays audio and mutes the microphone", async () => {
++  const { start, peer, rpc, input, audio, stream, microphone, controller, onEnd } = setup();
++  const call = start();
++  await flush();
++  expect(rpc.start).not.toHaveBeenCalled();
++  peer.gather();
++  await flush();
++  expect(rpc.start).toHaveBeenCalledWith({
++    threadId: input.threadId,
++    requestId: expect.any(String),
++    offerSdp: peer.localDescription.sdp,
++  });
++  expect(peer.setRemoteDescription).toHaveBeenCalledWith({ type: "answer", sdp: "answer" });
++  expect(rpc.connected).not.toHaveBeenCalled();
++  peer.change("connected");
++  const handle = await call;
++  expect(rpc.connected).toHaveBeenCalledWith(input);
++
++  const track = { kind: "audio" };
++  peer.dispatchEvent(Object.assign(new Event("track"), { track }));
++  expect(stream.addTrack).toHaveBeenCalledWith(track);
++  expect(audio.srcObject).toBe(stream);
++  expect(audio.play).toHaveBeenCalledOnce();
++  handle.setMuted(true);
++  expect(microphone.enabled).toBe(false);
++  handle.setMuted(false);
++  expect(microphone.enabled).toBe(true);
++
++  await vi.advanceTimersByTimeAsync(5_000);
++  expect(rpc.heartbeat).toHaveBeenCalledWith(input);
++  controller.abort();
++  await flush();
++  expect(rpc.end).toHaveBeenCalledExactlyOnceWith(input);
++  expect(peer.close).toHaveBeenCalledOnce();
++  expect(microphone.stop).toHaveBeenCalledOnce();
++  expect(audio.pause).toHaveBeenCalledOnce();
++  expect(audio.srcObject).toBeNull();
++  expect(onEnd).not.toHaveBeenCalled();
++});
++
++it("ends a session allocated by a late start response after navigation", async () => {
++  const { start, peer, rpc, input, answer, page, microphone, onEnd } = setup();
++  const pending = Promise.withResolvers<ThreadLiveStartResult>();
++  rpc.start.mockReturnValue(pending.promise);
++  const call = start();
++  const canceled = expect(call).rejects.toMatchObject({ name: "AbortError" });
++  peer.gather();
++  await flush();
++  expect(rpc.start).toHaveBeenCalledOnce();
++  page.dispatchEvent(new Event("pagehide"));
++  await canceled;
++  expect(microphone.stop).toHaveBeenCalledOnce();
++  pending.resolve(answer);
++  await flush();
++  expect(rpc.end).toHaveBeenCalledExactlyOnceWith(input);
++  expect(peer.setRemoteDescription).not.toHaveBeenCalled();
++  expect(rpc.connected).not.toHaveBeenCalled();
++  expect(onEnd).not.toHaveBeenCalled();
++});
++
++it("resubscribes from the last turn, ignores stale events and recovers a disconnected peer", async () => {
++  const { connect, subscriptions, rpc, input, peer, onState, onEvent, controller } = setup();
++  await connect();
++  const first = subscriptions[0]!;
++  peer.change("disconnected");
++  first.close();
++  first.emit(turn(100));
++  expect(first.dispose).toHaveBeenCalledOnce();
++  expect(onState).toHaveBeenLastCalledWith("reconnecting", input.voiceSessionId);
++  await vi.advanceTimersByTimeAsync(1_000);
++  expect(rpc.subscribe).toHaveBeenLastCalledWith(
++    { ...input, afterSeq: 1 },
++    expect.any(Function),
++    expect.any(Function),
++  );
++  const second = subscriptions[1]!;
++  second.emit(turn(1));
++  second.emit(turn(2));
++  expect(onEvent.mock.calls).toEqual([[turn(1)], [turn(2)]]);
++  peer.change("connected");
++  expect(onState).toHaveBeenLastCalledWith("active", input.voiceSessionId);
++  controller.abort();
++  expect(second.dispose).toHaveBeenCalledOnce();
++});
++
++it("recovers a failed heartbeat and ends a call after the reconnect window", async () => {
++  const { connect, rpc, peer, input, onState, onEnd, microphone } = setup();
++  await connect();
++  rpc.heartbeat.mockRejectedValueOnce(new Error("offline"));
++  await vi.advanceTimersByTimeAsync(5_000);
++  expect(onState).toHaveBeenLastCalledWith("reconnecting", input.voiceSessionId);
++  await vi.advanceTimersByTimeAsync(1_000);
++  expect(onState).toHaveBeenLastCalledWith("active", input.voiceSessionId);
++  peer.change("disconnected");
++  await vi.advanceTimersByTimeAsync(15_000);
++  expect(onEnd).toHaveBeenCalledExactlyOnceWith(
++    expect.objectContaining({
++      message: "The live call could not reconnect.",
++    }),
++  );
++  expect(rpc.end).toHaveBeenCalledExactlyOnceWith(input);
++  expect(microphone.stop).toHaveBeenCalledOnce();
++});
++
++it("cleans up the reserved session when applying the answer fails", async () => {
++  const { start, peer, rpc, input, microphone, onEnd } = setup();
++  peer.setRemoteDescription.mockRejectedValueOnce(new Error("invalid answer"));
++  const rejected = expect(start()).rejects.toThrow("invalid answer");
++  peer.gather();
++  await rejected;
++  await flush();
++  expect(rpc.connected).not.toHaveBeenCalled();
++  expect(rpc.end).toHaveBeenCalledExactlyOnceWith(input);
++  expect(peer.close).toHaveBeenCalledOnce();
++  expect(microphone.stop).toHaveBeenCalledOnce();
++  expect(onEnd).not.toHaveBeenCalled();
++});
++
++it("ends the reserved session when the peer misses its connection deadline", async () => {
++  const { start, rpc, peer, microphone, input } = setup();
++  const rejected = expect(start()).rejects.toThrow("The live audio connection timed out.");
++  peer.gather();
++  await vi.advanceTimersByTimeAsync(30_000);
++  await rejected;
++  expect(rpc.connected).not.toHaveBeenCalled();
++  expect(rpc.end).toHaveBeenCalledExactlyOnceWith(input);
++  expect(microphone.stop).toHaveBeenCalledOnce();
++});
++
++it("confirms the peer when the server deadline looks expired on the browser clock", async () => {
++  const { connect, rpc, input, controller } = setup();
++  vi.setSystemTime(1_000 + 120_000);
++  await connect();
++  expect(rpc.connected).toHaveBeenCalledExactlyOnceWith(input);
++  controller.abort();
++});
++
++it("reports a clean end and releases an active call when the page is cached", async () => {
++  const { connect, page, onEnd, microphone, rpc, input, subscriptions } = setup();
++  await connect();
++  page.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
++  expect(onEnd).toHaveBeenCalledExactlyOnceWith(undefined);
++  expect(microphone.stop).toHaveBeenCalledOnce();
++  expect(rpc.end).toHaveBeenCalledExactlyOnceWith(input);
++  expect(subscriptions[0]?.dispose).toHaveBeenCalledOnce();
++});
++
++it("waits through closing and replays final turns before reporting a clean end", async () => {
++  const { connect, input, microphone, onEnd, onEvent, subscriptions } = setup();
++  await connect();
++  const stream = subscriptions[0]!;
++  stream.emit(sessionEvent(input, "closing", 1));
++  expect(microphone.stop).toHaveBeenCalledOnce();
++  expect(stream.dispose).not.toHaveBeenCalled();
++  expect(onEnd).not.toHaveBeenCalled();
++  await vi.advanceTimersByTimeAsync(5_500);
++  stream.emit(sessionEvent(input, "ended", 3));
++  stream.emit(turn(2));
++  expect(onEnd).not.toHaveBeenCalled();
++  stream.emit(turn(3));
++  expect(onEvent).toHaveBeenLastCalledWith(turn(3));
++  expect(onEnd).toHaveBeenCalledExactlyOnceWith(undefined);
++  expect(stream.dispose).toHaveBeenCalledOnce();
++});
++
++it("resumes interrupted terminal replay and reports the final failed state", async () => {
++  const { connect, input, peer, onEnd, onEvent, rpc, subscriptions } = setup();
++  await connect();
++  peer.change("failed");
++  const first = subscriptions[0]!;
++  first.emit(sessionEvent(input, "closing", 2));
++  first.emit(turn(2));
++  first.close();
++  expect(onEnd).not.toHaveBeenCalled();
++  await vi.advanceTimersByTimeAsync(1_000);
++  expect(rpc.subscribe).toHaveBeenLastCalledWith(
++    { ...input, afterSeq: 2 },
++    expect.any(Function),
++    expect.any(Function),
++  );
++  const second = subscriptions[1]!;
++  second.emit(sessionEvent(input, "failed", 3, "snapshot"));
++  expect(onEnd).not.toHaveBeenCalled();
++  second.emit(turn(3));
++  expect(onEvent).toHaveBeenLastCalledWith(turn(3));
++  expect(onEnd).toHaveBeenCalledExactlyOnceWith(
++    expect.objectContaining({ message: "The live session ended unexpectedly." }),
++  );
++});
++
++it("bounds the wait for a closing session without a final status", async () => {
++  const { connect, input, onEnd, rpc, subscriptions } = setup();
++  await connect();
++  subscriptions[0]?.emit(sessionEvent(input, "closing", 1));
++  await vi.advanceTimersByTimeAsync(11_999);
++  expect(onEnd).not.toHaveBeenCalled();
++  await vi.advanceTimersByTimeAsync(1);
++  expect(onEnd).toHaveBeenCalledExactlyOnceWith(
++    expect.objectContaining({ message: "The live session did not finish closing." }),
++  );
++  expect(rpc.heartbeat).not.toHaveBeenCalled();
++  expect(subscriptions[0]?.dispose).toHaveBeenCalledOnce();
++});
++
++it("tears down an active call if the remote audio cannot play", async () => {
++  const { connect, audio, peer, rpc, input, subscriptions, onEnd } = setup();
++  await connect();
++  const error = new Error("Playback blocked");
++  audio.play.mockRejectedValueOnce(error);
++  peer.dispatchEvent(Object.assign(new Event("track"), { track: { kind: "audio" } }));
++  await flush();
++  expect(onEnd).toHaveBeenCalledExactlyOnceWith(error);
++  expect(rpc.end).toHaveBeenCalledExactlyOnceWith(input);
++  expect(subscriptions[0]?.dispose).toHaveBeenCalledOnce();
++});
+--- /dev/null
++++ b/apps/web/src/threadLive/liveCall.ts
+@@ -0,0 +1,362 @@
++import { randomUUID } from "../lib/utils";
++import type {
++  ThreadId,
++  ThreadLiveEvent,
++  ThreadLiveSessionInput,
++  ThreadLiveStatus,
++} from "@t3tools/contracts";
++
++import { attachLiveCallMicrophone } from "../speech/liveCallMicrophone";
++import type { LiveRpc } from "./rpc";
++
++const HEARTBEAT_MS = 5_000;
++const RETRY_MS = 1_000;
++const RECONNECT_MS = 15_000;
++const START_TIMEOUT_MS = 30_000;
++const PEER_TIMEOUT_MS = 30_000;
++// Leave room for the server's five-second upstream hangup deadline and RPC replay.
++const FINAL_REPLAY_MS = 12_000;
++
++interface LiveCallOptions {
++  rpc: LiveRpc;
++  threadId: ThreadId;
++  signal: AbortSignal;
++  onState: (state: "connecting" | "active" | "reconnecting", voiceSessionId?: string) => void;
++  onEvent: (event: ThreadLiveEvent) => void;
++  onEnd: (error?: Error) => void;
++}
++
++function asError(error: unknown): Error {
++  return error instanceof Error ? error : new Error("The live call failed.");
++}
++
++function terminal(status: ThreadLiveStatus): boolean {
++  return status.state === "closing" || status.state === "ended" || status.state === "failed";
++}
++
++function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
++  return new Promise((resolve, reject) => {
++    const abort = () => reject(signal.reason);
++    promise.then(
++      (value) => {
++        signal.removeEventListener("abort", abort);
++        resolve(value);
++      },
++      (error: unknown) => {
++        signal.removeEventListener("abort", abort);
++        reject(error);
++      },
++    );
++    if (signal.aborted) abort();
++    else signal.addEventListener("abort", abort, { once: true });
++  });
++}
++
++function waitForPeer(
++  peer: RTCPeerConnection,
++  event: "icegatheringstatechange" | "connectionstatechange",
++  ready: () => boolean,
++  signal: AbortSignal,
++): Promise<void> {
++  return new Promise((resolve, reject) => {
++    const cleanup = () => {
++      peer.removeEventListener(event, check);
++      signal.removeEventListener("abort", abort);
++    };
++    const abort = () => {
++      cleanup();
++      reject(signal.reason);
++    };
++    const check = () => {
++      if (signal.aborted) abort();
++      else if (ready()) {
++        cleanup();
++        resolve();
++      }
++    };
++    peer.addEventListener(event, check);
++    signal.addEventListener("abort", abort, { once: true });
++    check();
++  });
++}
++
++export async function startLiveCall(
++  { rpc, threadId, signal, onState, onEvent, onEnd }: LiveCallOptions,
++  attachMicrophone = attachLiveCallMicrophone,
++): Promise<{ setMuted(muted: boolean): void }> {
++  signal.throwIfAborted();
++  const lifetime = new AbortController();
++  const callSignal = lifetime.signal;
++  const media = new AbortController();
++  const peer = new RTCPeerConnection();
++  const audio = new Audio();
++  const remoteAudio = new MediaStream();
++  audio.autoplay = true;
++
++  let session: ThreadLiveSessionInput | undefined;
++  let established = false;
++  let afterSeq = 0;
++  let subscriptionGeneration = 0;
++  let unsubscribe: (() => void) | undefined;
++  let subscriptionReady = true;
++  let heartbeatHealthy = true;
++  let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
++  let subscriptionTimer: ReturnType<typeof setTimeout> | undefined;
++  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
++  let startupTimer: ReturnType<typeof setTimeout> | undefined;
++  let finalReplayTimer: ReturnType<typeof setTimeout> | undefined;
++  let finalState: "ended" | "failed" | undefined;
++  let finalTurnCount: number | undefined;
++
++  async function endRemote(input: ThreadLiveSessionInput) {
++    try {
++      await rpc.end(input);
++    } catch {
++      // The server lease expires if teardown cannot reach it.
++    }
++  }
++
++  function stopMedia() {
++    if (media.signal.aborted) return;
++    media.abort();
++    peer.removeEventListener("connectionstatechange", peerChanged);
++    peer.removeEventListener("track", playTrack);
++    peer.close();
++    audio.pause();
++    audio.srcObject = null;
++  }
++
++  function stop(reason: unknown, unexpected = false) {
++    if (callSignal.aborted) return;
++    lifetime.abort(reason);
++    clearTimeout(startupTimer);
++    clearTimeout(heartbeatTimer);
++    clearTimeout(subscriptionTimer);
++    clearTimeout(reconnectTimer);
++    clearTimeout(finalReplayTimer);
++    signal.removeEventListener("abort", abort);
++    window.removeEventListener("pagehide", leave);
++    subscriptionGeneration++;
++    stopMedia();
++    if (session) void endRemote(session);
++    unsubscribe?.();
++    if (unexpected && established) onEnd(reason === undefined ? undefined : asError(reason));
++  }
++
++  const abort = () => stop(signal.reason);
++  const leave = (event: PageTransitionEvent) => {
++    if (event.persisted && established) stop(undefined, true);
++    else stop(new DOMException("The page was left.", "AbortError"));
++  };
++  const fail = (error: unknown) => stop(asError(error), true);
++
++  function finishReplay(fallback = new Error("The live session did not finish closing.")) {
++    if (finalState === "ended") stop(undefined, true);
++    else if (finalState === "failed") fail(new Error("The live session ended unexpectedly."));
++    else fail(fallback);
++  }
++
++  function waitForFinalReplay(fallback?: Error) {
++    if (finalReplayTimer !== undefined || callSignal.aborted) return;
++    // The stream sends the final header before replaying the remaining turns.
++    finalReplayTimer = setTimeout(() => finishReplay(fallback), FINAL_REPLAY_MS);
++    clearTimeout(heartbeatTimer);
++    clearTimeout(reconnectTimer);
++    stopMedia();
++  }
++
++  function recordClosingStatus(status: ThreadLiveStatus, turnCount?: number) {
++    waitForFinalReplay();
++    if (status.state === "ended" || status.state === "failed") {
++      finalState = status.state;
++      if (turnCount !== undefined) finalTurnCount = turnCount;
++    }
++  }
++
++  function updateConnection() {
++    if (!established || !session || callSignal.aborted || finalReplayTimer !== undefined) return;
++    const connected = peer.connectionState === "connected" && subscriptionReady && heartbeatHealthy;
++    if (connected && reconnectTimer !== undefined) {
++      clearTimeout(reconnectTimer);
++      reconnectTimer = undefined;
++      onState("active", session.voiceSessionId);
++    } else if (!connected && reconnectTimer === undefined) {
++      reconnectTimer = setTimeout(
++        () => fail(new Error("The live call could not reconnect.")),
++        RECONNECT_MS,
++      );
++      onState("reconnecting", session.voiceSessionId);
++    }
++  }
++
++  function peerChanged() {
++    if (peer.connectionState === "failed" || peer.connectionState === "closed") {
++      const error = new Error("The live audio connection closed.");
++      if (established) waitForFinalReplay(error);
++      else fail(error);
++    } else {
++      updateConnection();
++    }
++  }
++
++  function playTrack({ track }: RTCTrackEvent) {
++    if (media.signal.aborted || track.kind !== "audio") return;
++    remoteAudio.addTrack(track);
++    audio.srcObject = remoteAudio;
++    void audio.play().catch((error: unknown) => {
++      if (!media.signal.aborted) fail(error);
++    });
++  }
++
++  function subscribe(input: ThreadLiveSessionInput) {
++    if (callSignal.aborted) return;
++    const generation = ++subscriptionGeneration;
++    const closed = () => {
++      if (generation !== subscriptionGeneration || callSignal.aborted) return;
++      subscriptionGeneration++;
++      const dispose = unsubscribe;
++      unsubscribe = undefined;
++      subscriptionReady = false;
++      subscriptionTimer = setTimeout(() => subscribe(input), RETRY_MS);
++      dispose?.();
++      updateConnection();
++    };
++
++    try {
++      const dispose = rpc.subscribe(
++        { ...input, afterSeq },
++        (event) => {
++          if (generation !== subscriptionGeneration || callSignal.aborted) return;
++          if (event._tag === "turn") {
++            if (event.turn.sessionSeq <= afterSeq) return;
++            afterSeq = event.turn.sessionSeq;
++          }
++          onEvent(event);
++          if (callSignal.aborted) return;
++          if ((event._tag === "snapshot" || event._tag === "status") && terminal(event.header)) {
++            recordClosingStatus(event.header, event.header.turnCount);
++          }
++          if (finalReplayTimer !== undefined) {
++            if (finalTurnCount !== undefined && afterSeq >= finalTurnCount) finishReplay();
++            return;
++          }
++          subscriptionReady = true;
++          updateConnection();
++        },
++        closed,
++      );
++      if (generation === subscriptionGeneration) unsubscribe = dispose;
++      else dispose();
++    } catch {
++      closed();
++    }
++  }
++
++  async function heartbeat(input: ThreadLiveSessionInput): Promise<void> {
++    let nextDelay = HEARTBEAT_MS;
++    try {
++      const status = await abortable(
++        rpc.heartbeat(input),
++        AbortSignal.any([callSignal, AbortSignal.timeout(HEARTBEAT_MS)]),
++      );
++      if (callSignal.aborted) return;
++      if (terminal(status)) {
++        recordClosingStatus(status);
++        return;
++      }
++      if (finalReplayTimer !== undefined) return;
++      heartbeatHealthy = status.state === "active";
++    } catch {
++      if (callSignal.aborted || finalReplayTimer !== undefined) return;
++      heartbeatHealthy = false;
++      nextDelay = RETRY_MS;
++    }
++    updateConnection();
++    if (!callSignal.aborted) {
++      heartbeatTimer = setTimeout(() => void heartbeat(input), nextDelay);
++    }
++  }
++
++  signal.addEventListener("abort", abort, { once: true });
++  window.addEventListener("pagehide", leave, { once: true });
++  peer.addEventListener("connectionstatechange", peerChanged);
++  peer.addEventListener("track", playTrack);
++
++  try {
++    startupTimer = setTimeout(() => fail(new Error("The live call timed out.")), START_TIMEOUT_MS);
++    onState("connecting");
++    callSignal.throwIfAborted();
++    const microphone = await abortable(attachMicrophone(peer, media.signal), callSignal);
++    callSignal.throwIfAborted();
++    const offer = await abortable(peer.createOffer(), callSignal);
++    callSignal.throwIfAborted();
++    await abortable(peer.setLocalDescription(offer), callSignal);
++    await waitForPeer(
++      peer,
++      "icegatheringstatechange",
++      () => peer.iceGatheringState === "complete",
++      callSignal,
++    );
++    callSignal.throwIfAborted();
++    const offerSdp = peer.localDescription?.sdp;
++    if (!offerSdp) throw new Error("Could not prepare the live audio offer.");
++
++    const result = await abortable(
++      rpc.start({ threadId, requestId: randomUUID(), offerSdp }).then((result) => {
++        const input = { threadId, voiceSessionId: result.voiceSessionId };
++        // The RPC can allocate a session even after the local call has been canceled.
++        if (callSignal.aborted) void endRemote(input);
++        else session = input;
++        return result;
++      }),
++      callSignal,
++    );
++    callSignal.throwIfAborted();
++    const input = { threadId, voiceSessionId: result.voiceSessionId };
++    if (result.state !== "awaiting_peer") {
++      throw new Error("The live session did not provide an audio answer.");
++    }
++    clearTimeout(startupTimer);
++    // The server enforces its own deadline. A browser clock may be ahead of the server.
++    startupTimer = setTimeout(
++      () => fail(new Error("The live audio connection timed out.")),
++      PEER_TIMEOUT_MS,
++    );
++    onState("connecting", input.voiceSessionId);
++    callSignal.throwIfAborted();
++    await abortable(
++      peer.setRemoteDescription({ type: "answer", sdp: result.answerSdp }),
++      callSignal,
++    );
++    const peerConnected = () =>
++      waitForPeer(
++        peer,
++        "connectionstatechange",
++        () => peer.connectionState === "connected",
++        callSignal,
++      );
++    await peerConnected();
++    callSignal.throwIfAborted();
++    const status = await abortable(rpc.connected(input), callSignal);
++    if (status.state !== "active") throw new Error("The live session did not become active.");
++    await peerConnected();
++    callSignal.throwIfAborted();
++    clearTimeout(startupTimer);
++    onState("active", input.voiceSessionId);
++    callSignal.throwIfAborted();
++    established = true;
++    subscribe(input);
++    updateConnection();
++    if (!callSignal.aborted && finalReplayTimer === undefined) {
++      heartbeatTimer = setTimeout(() => void heartbeat(input), HEARTBEAT_MS);
++    }
++    return {
++      setMuted(muted) {
++        if (!media.signal.aborted) microphone.enabled = !muted;
++      },
++    };
++  } catch (error) {
++    stop(error);
++    throw error;
++  }
++}
+--- /dev/null
++++ b/apps/web/src/threadLive/liveHistoryRows.test.ts
+@@ -0,0 +1,92 @@
++import { MessageId, ThreadId, TurnItemId, type ThreadLiveSessionHeader } from "@t3tools/contracts";
++import { expect, it } from "vite-plus/test";
++import type { MessagesTimelineRow } from "../components/chat/MessagesTimeline.logic";
++import { deriveTimelineEntriesFromVisibleTurnItems } from "../session-logic";
++import { makeStreamingTimelineFixture } from "../test-fixtures";
++import { insertLiveHistoryRows } from "./liveHistoryRows";
++
++const fixture = makeStreamingTimelineFixture("Reply");
++const messages: MessagesTimelineRow[] = deriveTimelineEntriesFromVisibleTurnItems({
++  visibleTurnItems: fixture.visibleTurnItems,
++  optimisticMessages: [],
++}).flatMap((entry) =>
++  entry.kind === "message"
++    ? [
++        {
++          ...entry,
++          showAssistantMeta: false,
++          showAssistantCopyButton: false,
++          assistantCopyStreaming: false,
++        },
++      ]
++    : [],
++);
++
++function call(
++  ordinal: number,
++  overrides: Partial<ThreadLiveSessionHeader> = {},
++): ThreadLiveSessionHeader {
++  return {
++    threadId: fixture.threadId,
++    voiceSessionId: String(ordinal),
++    sessionOrdinal: ordinal,
++    state: "ended",
++    startedMs: Date.parse(fixture.time(8)),
++    startThreadSequence: ordinal,
++    anchorSourceThreadId: fixture.threadId,
++    anchorItemId: TurnItemId.make("history-assistant-item"),
++    firstDelegatedMessageId: null,
++    liveModelId: "voice-model",
++    leaseUntilMs: 0,
++    endedMs: Date.parse(fixture.time(20)),
++    endReason: null,
++    turnCount: 0,
++    delegationCount: 0,
++    ...overrides,
++  };
++}
++
++it("inserts multiple calls after the persisted anchor in session order", () => {
++  const rows = insertLiveHistoryRows(messages, [call(2), call(1), call(2)]);
++  expect(rows.map((row) => row.id)).toEqual([
++    "history-user",
++    "history-assistant",
++    "live-call:1",
++    "live-call:2",
++    "live-user",
++    "live-assistant",
++  ]);
++  expect(rows[1]).toBe(messages[1]);
++});
++
++it("uses a delegation or timestamp when the source anchor is outside the visible window", () => {
++  const missingAnchor = { anchorSourceThreadId: ThreadId.make("another-thread") };
++  const rows = insertLiveHistoryRows(messages, [
++    call(1, { ...missingAnchor, firstDelegatedMessageId: MessageId.make("live-user") }),
++    call(2, missingAnchor),
++  ]);
++  expect(rows.map((row) => row.id)).toEqual([
++    "history-user",
++    "history-assistant",
++    "live-call:1",
++    "live-user",
++    "live-assistant",
++    "live-call:2",
++  ]);
++});
++
++it("projects voice-only calls without adding message rows", () => {
++  expect(
++    insertLiveHistoryRows(
++      [],
++      [
++        call(2, { anchorItemId: null, anchorSourceThreadId: null }),
++        call(1, { anchorItemId: null, anchorSourceThreadId: null }),
++      ],
++    ).map(({ id, kind }) => [id, kind]),
++  ).toEqual([
++    ["live-call:1", "live-call"],
++    ["live-call:2", "live-call"],
++  ]);
++  expect(insertLiveHistoryRows(messages, [])).toBe(messages);
++});
+--- /dev/null
++++ b/apps/web/src/threadLive/liveHistoryRows.ts
+@@ -0,0 +1,74 @@
++import type { ThreadLiveSessionHeader } from "@t3tools/contracts";
++import type { MessagesTimelineRow } from "../components/chat/MessagesTimeline.logic";
++
++const anchorKey = (threadId: string, itemId: string) => JSON.stringify([threadId, itemId]);
++
++export function insertLiveHistoryRows(
++  rows: MessagesTimelineRow[],
++  sessions: readonly ThreadLiveSessionHeader[],
++): MessagesTimelineRow[] {
++  if (sessions.length === 0) return rows;
++
++  const anchors = new Map<string, number>();
++  const messages = new Map<string, number>();
++  const timestamps: { time: number; slot: number }[] = [];
++  for (const [index, row] of rows.entries()) {
++    if (row.kind === "message") {
++      const source = row.projectedItem;
++      const next = rows[index + 1];
++      const slot =
++        next?.kind === "assistant-meta" && next.message.id === row.message.id
++          ? index + 2
++          : index + 1;
++      if (source) anchors.set(anchorKey(source.sourceThreadId, source.sourceItemId), slot);
++      messages.set(row.message.id, index);
++    }
++    if (row.kind !== "working" && row.kind !== "worktree-setup" && row.createdAt !== null) {
++      const time = Date.parse(row.createdAt);
++      if (Number.isFinite(time)) timestamps.push({ time, slot: index + 1 });
++    }
++  }
++  timestamps.sort((a, b) => a.time - b.time || a.slot - b.slot);
++
++  const bySlot = new Map<number, MessagesTimelineRow[]>();
++  const uniqueSessions = new Map(sessions.map((session) => [session.voiceSessionId, session]));
++  // Several calls can share one anchor, including a thread with no written messages.
++  const ordered = [...uniqueSessions.values()].sort((a, b) => a.sessionOrdinal - b.sessionOrdinal);
++  for (const session of ordered) {
++    const anchorSlot =
++      session.anchorSourceThreadId !== null && session.anchorItemId !== null
++        ? anchors.get(anchorKey(session.anchorSourceThreadId, session.anchorItemId))
++        : undefined;
++    const delegationSlot =
++      session.firstDelegatedMessageId === null
++        ? undefined
++        : messages.get(session.firstDelegatedMessageId);
++    let low = 0;
++    let high = timestamps.length;
++    while (low < high) {
++      const middle = Math.floor((low + high) / 2);
++      if (timestamps[middle]!.time <= session.startedMs) low = middle + 1;
++      else high = middle;
++    }
++    const fallbackSlot = timestamps[low - 1]?.slot ?? 0;
++    const slot = anchorSlot ?? delegationSlot ?? fallbackSlot;
++    const row: MessagesTimelineRow = {
++      kind: "live-call",
++      id: `live-call:${session.voiceSessionId}`,
++      createdAt: new Date(session.startedMs).toISOString(),
++      header: session,
++    };
++    const group = bySlot.get(slot);
++    if (group) group.push(row);
++    else bySlot.set(slot, [row]);
++  }
++
++  const result: MessagesTimelineRow[] = [];
++  for (let slot = 0; slot <= rows.length; slot++) {
++    const calls = bySlot.get(slot);
++    if (calls) result.push(...calls);
++    const row = rows[slot];
++    if (row) result.push(row);
++  }
++  return result;
++}
+--- /dev/null
++++ b/apps/web/src/threadLive/rpc.ts
+@@ -0,0 +1,146 @@
++import { useAtomValue } from "@effect/atom-react";
++import {
++  EnvironmentRegistry,
++  type EnvironmentSupervisor,
++} from "@t3tools/client-runtime/connection";
++import {
++  requestGuarded as request,
++  runStreamGuarded as runStream,
++} from "@t3tools/client-runtime/rpc";
++import {
++  AuthOrchestrationReadScope,
++  AuthOrchestrationOperateScope,
++  WS_METHODS,
++  type EnvironmentId,
++  type ThreadId,
++  type ThreadLiveStartInput,
++  type ThreadLiveStartResult,
++  type ThreadLiveSessionInput,
++  type ThreadLiveStatus,
++  type ThreadLiveHistoryInput,
++  type ThreadLiveHistoryResult,
++  type ThreadLiveSubscribeInput,
++  type ThreadLiveEvent,
++} from "@t3tools/contracts";
++import * as Cause from "effect/Cause";
++import * as Effect from "effect/Effect";
++import * as Exit from "effect/Exit";
++import * as Stream from "effect/Stream";
++import { Atom, AtomRegistry } from "effect/reactivity";
++import { msg } from "gt-react";
++import { useState } from "react";
++import { connectionAtomRuntime } from "../connection/runtime";
++import { m } from "../i18n/messages";
++import { appAtomRegistry } from "../rpc/atomRegistry";
++import { useEnvironmentSessionId, useEnvironmentScope } from "../state/session";
++
++export interface LiveRpc {
++  start(input: ThreadLiveStartInput): Promise<ThreadLiveStartResult>;
++  connected(input: ThreadLiveSessionInput): Promise<ThreadLiveStatus>;
++  heartbeat(input: ThreadLiveSessionInput): Promise<ThreadLiveStatus>;
++  end(input: ThreadLiveSessionInput): Promise<ThreadLiveStatus>;
++  history(input: ThreadLiveHistoryInput): Promise<ThreadLiveHistoryResult>;
++  subscribe(
++    input: ThreadLiveSubscribeInput,
++    onEvent: (event: ThreadLiveEvent) => void,
++    onClose: () => void,
++  ): () => void;
++}
++
++const revisions = Atom.family((key: string) =>
++  Atom.make(0).pipe(Atom.withLabel(`live-history:${key}`)),
++);
++export function useLiveHistoryRevision(environmentId: EnvironmentId, threadId: ThreadId) {
++  return useAtomValue(revisions(JSON.stringify([environmentId, threadId])));
++}
++
++function rpcError(cause: unknown) {
++  const tag = typeof cause === "object" && cause !== null && "_tag" in cause ? cause._tag : null;
++  if (tag === "CallBusy")
++    return new Error(m(msg("Another call is in progress. End it before starting a new call.")));
++  const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : null;
++  if (code === "unavailable")
++    return new Error(m(msg("Check the Live Calls connection in Voice & Calls settings.")));
++  if (code === "thread_not_ready") return new Error(m(msg("This thread isn’t ready for a call.")));
++  if (code === "provider_error")
++    return new Error(
++      m(msg("Couldn’t connect to the voice provider. Check the model, endpoint and key.")),
++    );
++  return new Error(m(msg("Couldn’t reach Live Calls on this environment.")));
++}
++
++export function createLiveRpc(environmentId: EnvironmentId): LiveRpc {
++  const refresh = (threadId: ThreadId) =>
++    appAtomRegistry.update(revisions(JSON.stringify([environmentId, threadId])), (n) => n + 1);
++  const run = async <A, E>(
++    task: Effect.Effect<A, E, EnvironmentRegistry.EnvironmentRegistry>,
++    signal?: AbortSignal,
++  ) => {
++    const result = await Effect.runPromiseExit(
++      AtomRegistry.getResult(appAtomRegistry, connectionAtomRuntime).pipe(
++        Effect.flatMap((context) => Effect.provide(task, context)),
++      ),
++      signal ? { signal } : undefined,
++    );
++    if (Exit.isFailure(result)) throw rpcError(Cause.squash(result.cause));
++    return result.value;
++  };
++  const unary = <A, E>(task: Effect.Effect<A, E, EnvironmentSupervisor.EnvironmentSupervisor>) =>
++    run(
++      Effect.flatMap(EnvironmentRegistry.EnvironmentRegistry, (registry) =>
++        registry.run(environmentId, task),
++      ),
++    );
++  return {
++    async start(input) {
++      const result = await unary(request(WS_METHODS.threadLiveStart, input));
++      refresh(input.threadId);
++      return result;
++    },
++    async connected(input) {
++      const result = await unary(request(WS_METHODS.threadLiveConnected, input));
++      refresh(input.threadId);
++      return result;
++    },
++    heartbeat: (input) => unary(request(WS_METHODS.threadLiveHeartbeat, input)),
++    end: (input) =>
++      unary(request(WS_METHODS.threadLiveEnd, input)).finally(() => refresh(input.threadId)),
++    history: (input) => unary(request(WS_METHODS.threadLiveHistory, input)),
++    subscribe(input, onEvent, onClose) {
++      // This stream follows one peer. The call controller owns reconnect and the replay cursor.
++      const controller = new AbortController();
++      const task = Effect.flatMap(EnvironmentRegistry.EnvironmentRegistry, (registry) =>
++        Stream.runForEach(
++          registry.runStream(environmentId, runStream(WS_METHODS.threadLiveSubscribe, input)),
++          (event) =>
++            Effect.sync(() => {
++              if (controller.signal.aborted) return;
++              if (event._tag === "turn" || event._tag === "status") refresh(input.threadId);
++              onEvent(event);
++            }),
++        ),
++      );
++      const closed = () => {
++        if (!controller.signal.aborted) onClose();
++      };
++      void run(task, controller.signal).then(closed, closed);
++      return () => controller.abort();
++    },
++  };
++}
++
++export function useLiveRpc(environmentId: EnvironmentId | null): LiveRpc | null {
++  const owner = useEnvironmentSessionId(environmentId);
++  const read = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
++  const operate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
++  const key =
++    environmentId && owner && read && operate ? JSON.stringify([environmentId, owner]) : null;
++  const make = () => ({ key, rpc: key && environmentId ? createLiveRpc(environmentId) : null });
++  const [state, setState] = useState(make);
++  if (state.key !== key) {
++    const next = make();
++    setState(next);
++    return next.rpc;
++  }
++  return state.rpc;
++}
