@@ -1,0 +1,1866 @@
+diff --git a/apps/server/src/device/DeviceService.test.ts b/apps/server/src/device/DeviceService.test.ts
+index 23590b5..37b6ba4 100644
+--- a/apps/server/src/device/DeviceService.test.ts
++++ b/apps/server/src/device/DeviceService.test.ts
+@@ -399,6 +399,7 @@ const fixture = Effect.fn("fixture")(function* (
+       ServerSettings.ServerSettingsService,
+       ServerSettings.ServerSettingsService.of({
+         updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
++        updateOpenAiVoiceKey: () => Effect.die("Unexpected OpenAI voice key update"),
+         updateProjectMcpServer: () => Effect.die("Unexpected MCP server update"),
+         withSettingsSnapshot: (use) => Effect.flatMap(Ref.get(settings), use),
+         start: Effect.void,
+diff --git a/apps/server/src/environment/ServerEnvironment.ts b/apps/server/src/environment/ServerEnvironment.ts
+index 9525a49..547f097 100644
+--- a/apps/server/src/environment/ServerEnvironment.ts
++++ b/apps/server/src/environment/ServerEnvironment.ts
+@@ -224,6 +224,7 @@ export const make = Effect.gen(function* () {
+     ...(databaseMigration === undefined ? {} : { databaseMigration }),
+     capabilities: {
+       repositoryIdentity: true,
++      openAiVoiceConfiguration: true,
+       connectionProbe: true,
+       attachmentUploads: true,
+       accessTokenRenewal: true,
+diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
+index 2556529..47cf70c 100644
+--- a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
++++ b/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
+@@ -568,6 +568,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
+     ),
+     updateSettings,
+     updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
++    updateOpenAiVoiceKey: () => Effect.die("Unexpected OpenAI voice key update"),
+     updateProjectMcpServer: () => Effect.die("Unexpected MCP server update"),
+     withSettingsSnapshot: (use) => Ref.get(settings).pipe(Effect.flatMap(use)),
+     streamChanges: Stream.fromPubSub(settingsChanges),
+diff --git a/apps/server/src/provider/ProviderRegistry.test.ts b/apps/server/src/provider/ProviderRegistry.test.ts
+index bb90a70..3b29855 100644
+--- a/apps/server/src/provider/ProviderRegistry.test.ts
++++ b/apps/server/src/provider/ProviderRegistry.test.ts
+@@ -453,6 +453,7 @@ function makeMutableServerSettingsService(
+           yield* PubSub.publish(changes, next);
+           return next;
+         }),
++      updateOpenAiVoiceKey: () => Effect.die("Unexpected OpenAI voice key update"),
+       updateProjectMcpServer: () => Effect.die("Unexpected MCP server update"),
+       withSettingsSnapshot: (use) => Ref.get(settingsRef).pipe(Effect.flatMap(use)),
+       get streamChanges() {
+diff --git a/apps/server/src/serverSettings.test.ts b/apps/server/src/serverSettings.test.ts
+index fd1f8e8..99047e5 100644
+--- a/apps/server/src/serverSettings.test.ts
++++ b/apps/server/src/serverSettings.test.ts
+@@ -1319,11 +1319,59 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
+     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
+   );
+ 
++  it.effect("binds the custom OpenAI voice key to its endpoint", () =>
++    Effect.gen(function* () {
++      const settings = yield* ServerSettingsModule.ServerSettingsService;
++      const baseUrl = "https://speech.example.test/proxy/v1";
++      const nextUrl = "https://other.example.test/v1";
++      yield* settings.updateOpenAiVoiceKey("official-fixture");
++      const rejected = yield* Effect.flip(settings.updateOpenAiVoiceKey("official-fixture", baseUrl));
++      assert.equal(rejected.operation, "bind-openai-voice-key");
++
++      const saved = yield* settings.updateOpenAiVoiceKey("custom-fixture", baseUrl + "/");
++      assert.equal(saved.cloudSpeechCredentials.openaiBaseUrl, baseUrl);
++      assert.equal(saved.cloudSpeechCredentials.openai, "official-fixture");
++      assert.equal(saved.cloudSpeechCredentials.openaiCustomKey, "custom-fixture");
++      assert.equal(
++        ServerSettingsModule.redactServerSettingsForClient(saved, { secretReferences: true })
++          .cloudSpeechCredentials.openaiCustomKey,
++        SECRET_REDACTED,
++      );
++
++      const patch = yield* decodeServerSettingsPatch({
++        cloudSpeechCredentials: { xai: "xai-fixture", openaiBaseUrl: nextUrl },
++      });
++      const patched = yield* settings.updateSettings(patch);
++      assert.equal(patched.cloudSpeechCredentials.openaiBaseUrl, baseUrl);
++      assert.equal(patched.cloudSpeechCredentials.openaiCustomKey, "custom-fixture");
++      yield* Effect.flip(settings.updateOpenAiVoiceKey("custom-fixture", nextUrl));
++      yield* Effect.flip(settings.updateOpenAiVoiceKey(null, nextUrl));
++
++      const reference = {
++        provider: SecretProviderId.make("personal"),
++        reference: "op://Private/Voice/custom",
++      };
++      const changed = yield* settings.updateOpenAiVoiceKey(reference, nextUrl);
++      assert.equal(changed.cloudSpeechCredentials.openaiBaseUrl, nextUrl);
++      assert.deepEqual(changed.cloudSpeechCredentials.openaiCustomKey, reference);
++      assert.equal(
++        ServerSettingsModule.redactServerSettingsForClient(changed, { secretReferences: false })
++          .cloudSpeechCredentials.openaiCustomKey,
++        SECRET_REDACTED,
++      );
++      yield* Effect.flip(settings.updateOpenAiVoiceKey(reference, baseUrl));
++      const official = yield* settings.updateOpenAiVoiceKey("official-fixture");
++      assert.isUndefined(official.cloudSpeechCredentials.openaiBaseUrl);
++      assert.isUndefined(official.cloudSpeechCredentials.openaiCustomKey);
++    }).pipe(Effect.provide(layerServerSettings())),
++  );
++
+   it.effect("knows every strictly decoded field that can hold a secret reference", () =>
+     Effect.sync(() => {
+       // Shipped clients decode these as strings. Each must be covered by the older-client case above.
+       assert.deepEqual(strictSecretReferencePaths(ServerSettings.ast), [
+         "cloudSpeechCredentials.openai",
++        "cloudSpeechCredentials.openaiCustomKey",
+         "cloudSpeechCredentials.xai",
+         "cloudSpeechCredentials.openrouter",
+         "cloudSpeechCredentials.elevenlabs",
+diff --git a/apps/server/src/serverSettings.ts b/apps/server/src/serverSettings.ts
+index 4809103..7b74836 100644
+--- a/apps/server/src/serverSettings.ts
++++ b/apps/server/src/serverSettings.ts
+@@ -1,5 +1,9 @@
+ import {
++  CloudSpeechApiKey,
++  DEFAULT_OPENAI_VOICE_BASE_URL,
+   DEFAULT_SERVER_SETTINGS,
++  normalizeOpenAiVoiceBaseUrl,
++  SettingsSecretValue,
+   type McpServerName,
+   type McpServerProjectOverride,
+   ModelSelection,
+@@ -357,6 +361,50 @@ function ensureProviderInstanceMutationAllowed(
+   return Effect.void;
+ }
+ 
++const sameVoiceCredential = Schema.toEquivalence(SettingsSecretValue);
++const isVoiceApiKey = Schema.is(CloudSpeechApiKey);
++
++function bindOpenAiVoiceKey(
++  current: ServerSettings,
++  materialized: ServerSettings,
++  key: SettingsSecretValue | null,
++  baseUrl: string | undefined,
++  settingsPath: string,
++): Effect.Effect<ServerSettings, ServerSettingsError> {
++  const saved = materialized.cloudSpeechCredentials;
++  const previousUrl =
++    normalizeOpenAiVoiceBaseUrl(saved.openaiBaseUrl ?? DEFAULT_OPENAI_VOICE_BASE_URL) ??
++    DEFAULT_OPENAI_VOICE_BASE_URL;
++  // Clearing removes the active key. Saving a key without a URL selects the official endpoint.
++  const nextUrl = normalizeOpenAiVoiceBaseUrl(
++    baseUrl ?? (key === null ? previousUrl : DEFAULT_OPENAI_VOICE_BASE_URL),
++  );
++  if (
++    nextUrl === undefined ||
++    (key !== null && !isSecretReference(key) && !isVoiceApiKey(key)) ||
++    (nextUrl !== previousUrl &&
++      (key === null ||
++        (nextUrl !== DEFAULT_OPENAI_VOICE_BASE_URL && sameVoiceCredential(key, saved.openai)) ||
++        (saved.openaiCustomKey !== undefined && sameVoiceCredential(key, saved.openaiCustomKey))))
++  ) {
++    return Effect.fail(
++      new ServerSettingsError({ settingsPath, operation: "bind-openai-voice-key" }),
++    );
++  }
++  const {
++    openaiBaseUrl: _base,
++    openaiCustomKey: _custom,
++    ...credentials
++  } = current.cloudSpeechCredentials;
++  return Effect.succeed({
++    ...current,
++    cloudSpeechCredentials:
++      nextUrl !== DEFAULT_OPENAI_VOICE_BASE_URL
++        ? { ...credentials, openaiBaseUrl: nextUrl, openaiCustomKey: key ?? "" }
++        : { ...credentials, openai: key ?? "" },
++  });
++}
++
+ export class ServerSettingsService extends Context.Service<
+   ServerSettingsService,
+   {
+@@ -373,6 +421,11 @@ export class ServerSettingsService extends Context.Service<
+       patch: ServerSettingsPatch,
+     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+ 
++    readonly updateOpenAiVoiceKey: (
++      key: SettingsSecretValue | null,
++      baseUrl?: string,
++    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
++
+     readonly updateProviderInstance: (
+       mutation: ProviderInstanceMutation,
+       patch?: ServerSettingsPatch,
+@@ -442,6 +495,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
+       updateTestSettings((currentSettings) =>
+         Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+       ),
++    updateOpenAiVoiceKey: (key, baseUrl) =>
++      updateTestSettings((current) =>
++        bindOpenAiVoiceKey(current, current, key, baseUrl, "test settings"),
++      ),
+     updateProviderInstance: (mutation, patch = {}) =>
+       updateTestSettings((currentSettings) =>
+         Effect.gen(function* () {
+@@ -1753,6 +1810,12 @@ const make = Effect.gen(function* () {
+           Effect.as(applyServerSettingsPatch(current, patch)),
+         ),
+       ),
++    updateOpenAiVoiceKey: (key, baseUrl) =>
++      updateAndPersistSettings({}, (current) =>
++        materializeSettingsSecrets(current).pipe(
++          Effect.flatMap((saved) => bindOpenAiVoiceKey(current, saved, key, baseUrl, settingsPath)),
++        ),
++      ),
+     updateProviderInstance: (mutation, patch = {}) =>
+       updateAndPersistSettings(patch, (current) =>
+         Effect.gen(function* () {
+diff --git a/apps/server/src/settingsSecrets.ts b/apps/server/src/settingsSecrets.ts
+index 459f18e..36ad586 100644
+--- a/apps/server/src/settingsSecrets.ts
++++ b/apps/server/src/settingsSecrets.ts
+@@ -1,3 +1,5 @@
++// oxlint-disable-next-line effecttsgo/node-builtin-import -- Secret names are derived synchronously during settings redaction.
++import * as NodeCrypto from "node:crypto";
+ import {
+   AntigravitySettings,
+   ClaudeSettings,
+@@ -246,7 +248,12 @@ function mapSecretFieldGroups(
+     cloudSpeechCredentials: mapFields(
+       settings.cloudSpeechCredentials,
+       voiceSecretFields,
+-      (provider) => `voice-cloud-${provider}`,
++      (provider) =>
++        provider === "openaiCustomKey"
++          ? `voice-cloud-openai-custom-${NodeCrypto.createHash("sha256")
++              .update(settings.cloudSpeechCredentials.openaiBaseUrl ?? "")
++              .digest("hex")}`
++          : `voice-cloud-${provider}`,
+     ) as ServerSettings["cloudSpeechCredentials"],
+     providerInstances,
+     sourceControlHosts,
+diff --git a/apps/server/src/speech/CloudSpeech.test.ts b/apps/server/src/speech/CloudSpeech.test.ts
+index 6bfed00..3df74ba 100644
+--- a/apps/server/src/speech/CloudSpeech.test.ts
++++ b/apps/server/src/speech/CloudSpeech.test.ts
+@@ -1,13 +1,17 @@
+ import * as NodeServices from "@effect/platform-node/NodeServices";
+ import { it } from "@effect/vitest";
+-import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, SecretProviderId } from "@t3tools/contracts";
++import {
++  DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
++  normalizeOpenAiVoiceBaseUrl,
++  SecretProviderId,
++} from "@t3tools/contracts";
+ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+ import * as Redacted from "effect/Redacted";
+ import * as Stream from "effect/Stream";
+ import * as FetchHttpClient from "effect/http/FetchHttpClient";
+-import { expect, vi } from "vite-plus/test";
++import { expect, test, vi } from "vite-plus/test";
+ import * as ServerSettings from "../serverSettings.ts";
+ import * as CloudSpeech from "./CloudSpeech.ts";
+ 
+@@ -281,3 +285,59 @@ it.effect("uploads to OpenRouter only for a listed exact model, as zero-retentio
+     expect(wav.readInt16LE(46)).toBe(16384);
+   }),
+ );
++
++test("accepts HTTPS and loopback HTTP OpenAI voice base URLs", () => {
++  expect(normalizeOpenAiVoiceBaseUrl("https://example.test/proxy/v1/")).toBe(
++    "https://example.test/proxy/v1",
++  );
++  expect(normalizeOpenAiVoiceBaseUrl("http://[::1]:8080/v1")).toBe("http://[::1]:8080/v1");
++  for (const value of [
++    "http://example.test/v1",
++    "http://127.example.test/v1",
++    "https://user:secret@example.test/v1",
++    "https://example.test/v1?key=secret",
++    "https://example.test/v1#fragment",
++    "https:///example.test/v1",
++  ]) {
++    expect(normalizeOpenAiVoiceBaseUrl(value)).toBeUndefined();
++  }
++});
++
++it.effect("sends custom OpenAI transcription only to its bound endpoint", () =>
++  Effect.gen(function* () {
++    const service = yield* CloudSpeech.CloudSpeech;
++    const upstream = vi.fn<typeof fetch>(async () => Response.json({ text: "hello" }));
++    const baseUrl = "https://speech.example.test/proxy/v1";
++    yield* service.setKey("openai", Redacted.make("official"));
++    yield* service.setKey("openai", Redacted.make("custom"), baseUrl);
++    const transcribe = service.transcribe(
++      "openai",
++      new Uint8Array(new Float32Array([0, 0.5]).buffer),
++      DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
++      "vendor/voice:v2",
++    );
++    expect(yield* transcribe.pipe(Effect.provideService(FetchHttpClient.Fetch, upstream))).toBe(
++      "hello",
++    );
++    const [url, init] = upstream.mock.calls[0]!;
++    expect(String(url)).toBe(baseUrl + "/audio/transcriptions");
++    expect(init?.redirect).toBe("error");
++    expect(sentKey(init)).toBe("custom");
++    expect((init!.body as FormData).get("model")).toBe("vendor/voice:v2");
++
++    yield* service.setKey("openai", null, baseUrl);
++    expect(yield* service.configured).toMatchObject({ openai: false, openaiBaseUrl: baseUrl });
++    expect(
++      yield* transcribe.pipe(Effect.provideService(FetchHttpClient.Fetch, upstream), Effect.flip),
++    ).toMatchObject({ reason: "missing-key" });
++    expect(upstream).toHaveBeenCalledTimes(1);
++  }).pipe(
++    Effect.provide(
++      CloudSpeech.layer.pipe(
++        Layer.provide(FetchHttpClient.layer),
++        Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
++        Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
++      ),
++    ),
++  ),
++);
+diff --git a/apps/server/src/speech/CloudSpeech.ts b/apps/server/src/speech/CloudSpeech.ts
+index 7e4ab0f..91b0d0f 100644
+--- a/apps/server/src/speech/CloudSpeech.ts
++++ b/apps/server/src/speech/CloudSpeech.ts
+@@ -8,6 +8,9 @@ import {
+ } from "@t3tools/contracts";
+ import {
+   CloudSpeechApiKey,
++  DEFAULT_OPENAI_VOICE_BASE_URL,
++  OpenAiVoiceModelId,
++  normalizeOpenAiVoiceBaseUrl,
+   CloudSpeechError,
+   CloudSpeechModel,
+   CloudSpeechModelId,
+@@ -15,6 +18,7 @@ import {
+   isSecretReference,
+   type SecretReference,
+   type ServerSettingsError,
++  type ServerSettings as ServerSettingsValue,
+   type CloudSpeechKeys,
+   type CloudSpeechProvider,
+   EnvironmentSpeechTranscriptionResult,
+@@ -137,7 +141,7 @@ const decodeElevenLabsVoices = Schema.decodeUnknownEffect(
+ );
+ 
+ const endpoints = {
+-  openai: { url: "https://api.openai.com/v1/audio/transcriptions", model: "gpt-transcribe" },
++  openai: { model: "gpt-transcribe" },
+   xai: { url: "https://api.x.ai/v1/stt", model: "grok-voice-transcribe-2.0" },
+   openrouter: { url: "https://openrouter.ai/api/v1/audio/transcriptions" },
+   elevenlabs: { url: "https://api.elevenlabs.io/v1/speech-to-text", model: "scribe_v3" },
+@@ -155,6 +159,18 @@ const OPENROUTER_CATALOG_URL =
+   "https://openrouter.ai/api/v1/models?output_modalities=transcription&zdr=true";
+ const isApiKey = Schema.is(CloudSpeechApiKey);
+ const isModelId = Schema.is(CloudSpeechModelId);
++const isOpenAiModelId = Schema.is(OpenAiVoiceModelId);
++
++function transcriptionCredential(
++  credentials: ServerSettingsValue["cloudSpeechCredentials"],
++  provider: CloudSpeechProvider,
++) {
++  const baseUrl = provider === "openai" ? credentials.openaiBaseUrl : undefined;
++  return {
++    baseUrl,
++    source: baseUrl === undefined ? credentials[provider] : credentials.openaiCustomKey,
++  };
++}
+ const sameCredential = Schema.toEquivalence(SettingsSecretValue);
+ const OpenRouterCatalog = Schema.Struct({
+   data: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.optionalKey(Schema.String) })),
+@@ -268,9 +284,10 @@ function audioBody(
+   audio: ArrayBuffer,
+   language: string,
+   options: SpeechTranscriptionOptions,
++  model?: string,
+ ) {
+   const form = new FormData();
+-  form.set("model", endpoints[provider].model);
++  form.set("model", model ?? endpoints[provider].model);
+   if (language !== "auto") form.set(provider === "openai" ? "languages[]" : "language", language);
+   for (const term of speechRecognitionWords(
+     options.speechHints,
+@@ -318,10 +335,12 @@ export class CloudSpeech extends Context.Service<
+     readonly setKey: (
+       provider: CloudSpeechProvider,
+       key: Redacted.Redacted<string> | SecretReference | null,
++      baseUrl?: string,
+     ) => Effect.Effect<void, ServerSettingsError>;
+     readonly startOpenAIRealtime: (
+       options: SpeechTranscriptionOptions,
+       wire: SpeechStreamWire,
++      model?: string,
+     ) => Effect.Effect<OpenAIRealtimeStream, CloudSpeechError, Scope.Scope>;
+     readonly transcribe: (
+       provider: CloudSpeechProvider,
+@@ -354,11 +373,12 @@ export const layer = Layer.effect(
+       return key;
+     });
+     const configured = credentials.pipe(
+-      Effect.map(({ openai, xai, openrouter, elevenlabs }) => ({
+-        openai: Boolean(openai),
+-        xai: Boolean(xai),
+-        openrouter: Boolean(openrouter),
+-        elevenlabs: Boolean(elevenlabs),
++      Effect.map((saved) => ({
++        openai: Boolean(transcriptionCredential(saved, "openai").source),
++        ...(saved.openaiBaseUrl === undefined ? {} : { openaiBaseUrl: saved.openaiBaseUrl }),
++        xai: Boolean(saved.xai),
++        openrouter: Boolean(saved.openrouter),
++        elevenlabs: Boolean(saved.elevenlabs),
+       })),
+     );
+     const execute = (request: HttpClientRequest.HttpClientRequest) =>
+@@ -802,30 +822,41 @@ export const layer = Layer.effect(
+     const setKey = Effect.fn("CloudSpeech.setKey")(function* (
+       provider: CloudSpeechProvider,
+       key: Redacted.Redacted<string> | SecretReference | null,
++      baseUrl?: string,
+     ) {
+-      yield* settings.updateSettings({
+-        cloudSpeechCredentials: {
+-          [provider]: Redacted.isRedacted(key) ? Redacted.value(key) : (key ?? ""),
+-        },
+-      });
++      const value = Redacted.isRedacted(key) ? Redacted.value(key) : key;
++      if (provider === "openai") {
++        yield* settings.updateOpenAiVoiceKey(value, baseUrl);
++        return;
++      }
++      yield* settings.updateSettings({ cloudSpeechCredentials: { [provider]: value ?? "" } });
+     });
+     const startOpenAIRealtime = Effect.fn("CloudSpeech.startOpenAIRealtime")(function* (
+       options: SpeechTranscriptionOptions,
+       wire: SpeechStreamWire,
++      model?: string,
+     ) {
+       const fail = (reason: CloudSpeechError["reason"]) =>
+         new CloudSpeechError({ provider: "openai", reason });
+-      if (options.speechTranslateToEnglish) return yield* fail("model-unavailable");
++      if (options.speechTranslateToEnglish || (model !== undefined && !isOpenAiModelId(model)))
++        return yield* fail("model-unavailable");
+       const openaiCredential = credentials.pipe(
+-        Effect.map(({ openai }) => openai),
++        Effect.map((saved) => transcriptionCredential(saved, "openai")),
+         Effect.mapError(() => fail("unavailable")),
+       );
+-      const source = yield* openaiCredential;
++      const { source, baseUrl } = yield* openaiCredential;
+       const key = yield* resolveKey(source, fail);
+       const current = yield* openaiCredential;
+-      if (!source || !current || !sameCredential(source, current))
+-        return yield* fail(current ? "key-changed" : "missing-key");
+-      return yield* connectOpenAIRealtime(key, options, wire);
++      if (
++        !source ||
++        !current.source ||
++        !sameCredential(source, current.source) ||
++        baseUrl !== current.baseUrl
++      )
++        return yield* fail(current.source ? "key-changed" : "missing-key");
++      const endpoint = normalizeOpenAiVoiceBaseUrl(baseUrl ?? DEFAULT_OPENAI_VOICE_BASE_URL);
++      if (endpoint === undefined) return yield* fail("unavailable");
++      return yield* connectOpenAIRealtime(key, options, wire, endpoint, model);
+     });
+     const transcribe = Effect.fn("CloudSpeech.transcribe")(
+       function* (
+@@ -834,9 +865,12 @@ export const layer = Layer.effect(
+         options: SpeechTranscriptionOptions,
+         model?: string,
+       ) {
+-        const source = (yield* credentials)[provider];
++        const { source, baseUrl } = transcriptionCredential(yield* credentials, provider);
+         if (!source) return yield* new CloudSpeechError({ provider, reason: "missing-key" });
+-        if (provider === "openrouter" && (!model || !isModelId(model)))
++        if (
++          (provider === "openrouter" && (!model || !isModelId(model))) ||
++          (provider === "openai" && model !== undefined && !isOpenAiModelId(model))
++        )
+           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
+         const samples = yield* Effect.try({
+           try: () => decodeSpeechPcm(pcm),
+@@ -854,21 +888,35 @@ export const layer = Layer.effect(
+           (reason, cause) => new CloudSpeechError({ provider, reason, cause }),
+         );
+         const audio = wave(samples);
+-        const request = HttpClientRequest.post(endpoints[provider].url).pipe(
++        const endpoint = normalizeOpenAiVoiceBaseUrl(baseUrl ?? DEFAULT_OPENAI_VOICE_BASE_URL);
++        const unavailable = () => new CloudSpeechError({ provider, reason: "unavailable" });
++        if (endpoint === undefined) return yield* unavailable();
++        const url =
++          provider === "openai" ? `${endpoint}/audio/transcriptions` : endpoints[provider].url;
++        const request = HttpClientRequest.post(url).pipe(
+           authorize(provider, key),
+           provider === "openrouter"
+             ? openRouterBody(model!, audio, language)
+             : provider === "elevenlabs"
+               ? elevenLabsAudioBody(audio, language, options)
+-              : audioBody(provider, audio, language, options),
++              : audioBody(
++                  provider,
++                  audio,
++                  language,
++                  options,
++                  provider === "openai" ? model : undefined,
++                ),
+         );
+-        const unavailable = () => new CloudSpeechError({ provider, reason: "unavailable" });
+         // A catalog fetch or vault lookup may have outlived the credential it started with.
+-        const current = (yield* credentials)[provider];
+-        if (!source || !current || !sameCredential(source, current))
++        const current = transcriptionCredential(yield* credentials, provider);
++        if (
++          !current.source ||
++          !sameCredential(source, current.source) ||
++          baseUrl !== current.baseUrl
++        )
+           return yield* new CloudSpeechError({
+             provider,
+-            reason: current ? "key-changed" : "missing-key",
++            reason: current.source ? "key-changed" : "missing-key",
+           });
+         const response = yield* execute(request).pipe(Effect.mapError(unavailable));
+         if (response.status < 200 || response.status >= 300)
+diff --git a/apps/server/src/speech/OpenAIRealtimeTranscription.ts b/apps/server/src/speech/OpenAIRealtimeTranscription.ts
+index 77f6198..9987a03 100644
+--- a/apps/server/src/speech/OpenAIRealtimeTranscription.ts
++++ b/apps/server/src/speech/OpenAIRealtimeTranscription.ts
+@@ -1,6 +1,7 @@
+ import { WebSocket } from "@effect/platform-node/NodeWS";
+ import {
+   CloudSpeechError,
++  DEFAULT_OPENAI_VOICE_BASE_URL,
+   type SpeechStreamText,
+   type SpeechTranscriptionOptions,
+ } from "@t3tools/contracts";
+@@ -14,7 +15,6 @@ import { applySpeechAliases, speechRecognitionWords } from "./customWords.ts";
+ import { removeSpeechFillerWords } from "./fillerWords.ts";
+ import { decodeSpeechPcm, type SpeechStreamWire } from "./SpeechService.ts";
+ 
+-const REALTIME_URL = "wss://api.openai.com/v1/realtime?intent=transcription";
+ const MODEL = "gpt-live-transcribe";
+ const RATE = 24_000;
+ const MIN_COMMIT_SAMPLES = RATE / 10;
+@@ -25,10 +25,10 @@ const unavailable = () => new CloudSpeechError({ provider: "openai", reason: "un
+ 
+ const InputSettings = Schema.Struct({
+   format: Schema.Struct({ type: Schema.Literal("audio/pcm"), rate: Schema.Literal(RATE) }),
+-  transcription: Schema.Struct({ model: Schema.Literal(MODEL) }),
++  transcription: Schema.Struct({ model: Schema.String }),
+   turn_detection: Schema.Null,
+ });
+-const isConfigured = Schema.is(
++const decodeConfigured = Schema.decodeUnknownOption(
+   Schema.Struct({
+     type: Schema.Literal("transcription"),
+     audio: Schema.Struct({ input: InputSettings }),
+@@ -76,17 +76,25 @@ function pcm24kEncoder() {
+   };
+ }
+ 
++export function openAiRealtimeUrl(baseUrl: string): string {
++  const url = new URL(`${baseUrl}/realtime?intent=transcription`);
++  url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
++  return url.href;
++}
++
+ export const connectOpenAIRealtime = Effect.fn("CloudSpeech.connectOpenAIRealtime")(function* (
+   key: string,
+   options: SpeechTranscriptionOptions,
+   wire: SpeechStreamWire,
++  baseUrl = DEFAULT_OPENAI_VOICE_BASE_URL,
++  model = MODEL,
+ ) {
+   let transport: WebSocket | undefined;
+   const socket = yield* Socket.fromWebSocket(
+     Effect.acquireRelease(
+       Effect.try({
+         try: () => {
+-          const ws = new WebSocket(REALTIME_URL, {
++          const ws = new WebSocket(openAiRealtimeUrl(baseUrl), {
+             headers: { Authorization: `Bearer ${key}` },
+             followRedirects: false,
+             maxPayload: SOCKET_BUFFER_LIMIT,
+@@ -105,7 +113,13 @@ export const connectOpenAIRealtime = Effect.fn("CloudSpeech.connectOpenAIRealtim
+     ),
+     { openTimeout: "10 seconds", disableReconnects: true },
+   );
+-  return yield* startOpenAIRealtime(socket, options, wire, () => transport?.bufferedAmount ?? 0);
++  return yield* startOpenAIRealtime(
++    socket,
++    options,
++    wire,
++    () => transport?.bufferedAmount ?? 0,
++    model,
++  );
+ });
+ 
+ export const startOpenAIRealtime = Effect.fn("CloudSpeech.startOpenAIRealtime")(function* (
+@@ -113,6 +127,7 @@ export const startOpenAIRealtime = Effect.fn("CloudSpeech.startOpenAIRealtime")(
+   options: SpeechTranscriptionOptions,
+   wire: SpeechStreamWire,
+   bufferedAmount: () => number = () => 0,
++  model = MODEL,
+ ) {
+   const ready = yield* Deferred.make<void, CloudSpeechError>();
+   const final = yield* Deferred.make<string, CloudSpeechError>();
+@@ -155,7 +170,7 @@ export const startOpenAIRealtime = Effect.fn("CloudSpeech.startOpenAIRealtime")(
+           input: {
+             format: { type: "audio/pcm", rate: RATE },
+             transcription: {
+-              model: MODEL,
++              model,
+               ...(language === "auto" ? {} : { languages: [language] }),
+               ...(keywords.length ? { keywords } : {}),
+             },
+@@ -176,7 +191,9 @@ export const startOpenAIRealtime = Effect.fn("CloudSpeech.startOpenAIRealtime")(
+         )
+           return yield* unavailable();
+         if (event.type === "session.updated") {
+-          if (!isConfigured(event.session)) return yield* unavailable();
++          const session = decodeConfigured(event.session);
++          if (session._tag === "None" || session.value.audio.input.transcription.model !== model)
++            return yield* unavailable();
+           configured = true;
+           yield* Deferred.succeed(ready, undefined);
+           continue;
+diff --git a/apps/server/src/speech/http.ts b/apps/server/src/speech/http.ts
+index cc49aba..9ec04a6 100644
+--- a/apps/server/src/speech/http.ts
++++ b/apps/server/src/speech/http.ts
+@@ -4,6 +4,7 @@ import {
+   AuthFilesystemReadScope,
+   AuthOrchestrationOperateScope,
+   AuthSettingsWriteScope,
++  CloudSpeechModelId,
+   type AuthEnvironmentScope,
+   EnvironmentAuthenticatedPrincipal,
+   EnvironmentHttpApi,
+@@ -40,6 +41,7 @@ import * as SpeechSynthesisStreams from "./synthesisStreams.ts";
+ 
+ const parseAudio = Option.liftThrowable(decodeSpeechPcmRequest);
+ const isTextGenerationError = Schema.is(TextGenerationError);
++const isOpenRouterModelId = Schema.is(CloudSpeechModelId);
+ 
+ // The body is buffered in memory, so it keeps a bound: about 4.6 hours of 16 kHz Float32 PCM,
+ // far past any dictation, rather than the default API limit.
+@@ -295,16 +297,21 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
+         Effect.fn("environment.voice.setCloudKey")(function* (args) {
+           yield* guard(args.endpoint.identifier, AuthSettingsWriteScope);
+           // The key is a setting, so saving it needs what the same settings patch would.
+-          const { key } = args.payload;
++          const { key, baseUrl } = args.payload;
++          if (baseUrl !== undefined && args.params.provider !== "openai")
++            return yield* failEnvironmentInvalidRequest("invalid_command");
+           const value = key === null || Redacted.isRedacted(key) ? "" : key;
+           for (const scope of requiredScopesForServerSettingsPatch({
+             cloudSpeechCredentials: { [args.params.provider]: value },
+           })) {
+             yield* requireEnvironmentScope(scope);
+           }
+-          yield* cloud
+-            .setKey(args.params.provider, args.payload.key)
+-            .pipe(Effect.catch((error) => failEnvironmentInternal("internal_error", error)));
++          const result = yield* cloud.setKey(args.params.provider, key, baseUrl).pipe(Effect.result);
++          if (result._tag === "Failure") {
++            if (result.failure.operation === "bind-openai-voice-key")
++              return yield* failEnvironmentInvalidRequest("invalid_command");
++            return yield* failEnvironmentInternal("internal_error", result.failure);
++          }
+         }),
+       )
+       .handle(
+@@ -374,6 +381,12 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
+         "transcribeCloud",
+         Effect.fn("environment.voice.transcribeCloud")(function* (args) {
+           yield* guard(args.endpoint.identifier);
++          if (
++            args.params.provider !== "openai" &&
++            args.query.model !== undefined &&
++            !isOpenRouterModelId(args.query.model)
++          )
++            return yield* failEnvironmentInvalidRequest("invalid_command");
+           const decoded = parseAudio(args.payload);
+           if (Option.isNone(decoded)) return yield* failEnvironmentInvalidRequest("invalid_audio");
+           const text = yield* cloud
+diff --git a/apps/server/src/speech/stream.test.ts b/apps/server/src/speech/stream.test.ts
+index 0a6fe35..c7ec220 100644
+--- a/apps/server/src/speech/stream.test.ts
++++ b/apps/server/src/speech/stream.test.ts
+@@ -12,7 +12,7 @@ import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "e
+ import { SpeechStreamEvent, DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
+ import type { SpeechService, SpeechStream } from "./SpeechService.ts";
+ import { runSpeechSocket } from "./stream.ts";
+-import { startOpenAIRealtime } from "./OpenAIRealtimeTranscription.ts";
++import { openAiRealtimeUrl, startOpenAIRealtime } from "./OpenAIRealtimeTranscription.ts";
+ import type { CloudSpeech } from "./CloudSpeech.ts";
+ import type * as NetAddress from "effect/net/NetAddress";
+ 
+@@ -24,6 +24,7 @@ function client(
+     audioEncoding?: "pcm16";
+     partialText?: boolean;
+     transcriptionMode?: "openai-realtime";
++    openaiModel?: string;
+   } = {},
+ ) {
+   const socket = new WebSocket(url);
+@@ -272,7 +273,10 @@ it.effect("releases the stream when the engine never answers a frame", () =>
+   }),
+ );
+ 
+-it.live("streams OpenAI audio and delivers deltas separately from acknowledgments", () =>
++it.live.each([
++  { openaiModel: undefined, expectedModel: "gpt-live-transcribe" },
++  { openaiModel: "vendor/realtime:v2", expectedModel: "vendor/realtime:v2" },
++])("streams OpenAI audio using $expectedModel", ({ openaiModel, expectedModel }) =>
+   Effect.gen(function* () {
+     const incoming = yield* Queue.unbounded<string>();
+     const outgoing = yield* Queue.unbounded<string>();
+@@ -304,6 +308,7 @@ it.live("streams OpenAI audio and delivers deltas separately from acknowledgment
+       async (url) => {
+         const connection = client(url, {
+           transcriptionMode: "openai-realtime",
++          ...(openaiModel === undefined ? {} : { openaiModel }),
+           audioEncoding: "pcm16",
+         });
+         try {
+@@ -315,7 +320,7 @@ it.live("streams OpenAI audio and delivers deltas separately from acknowledgment
+               audio: {
+                 input: {
+                   format: { type: "audio/pcm", rate: 24000 },
+-                  transcription: { model: "gpt-live-transcribe" },
++                  transcription: { model: expectedModel },
+                   turn_detection: null,
+                 },
+               },
+@@ -363,7 +368,21 @@ it.live("streams OpenAI audio and delivers deltas separately from acknowledgment
+           connection.socket.close();
+         }
+       },
+-      { startOpenAIRealtime: (options, wire) => startOpenAIRealtime(upstream, options, wire) },
++      {
++        startOpenAIRealtime: (options, wire, model) =>
++          startOpenAIRealtime(upstream, options, wire, undefined, model),
++      },
+     );
+   }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+ );
++
++it.effect("derives realtime URLs from the entire OpenAI voice base path", () =>
++  Effect.sync(() => {
++    expect(openAiRealtimeUrl("https://speech.example.test/proxy/v1")).toBe(
++      "wss://speech.example.test/proxy/v1/realtime?intent=transcription",
++    );
++    expect(openAiRealtimeUrl("http://127.0.0.1:8080/v1")).toBe(
++      "ws://127.0.0.1:8080/v1/realtime?intent=transcription",
++    );
++  }),
++);
+diff --git a/apps/server/src/speech/stream.ts b/apps/server/src/speech/stream.ts
+index 52849bd..567d865 100644
+--- a/apps/server/src/speech/stream.ts
++++ b/apps/server/src/speech/stream.ts
+@@ -67,7 +67,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
+               >
+             | undefined =
+             command.transcriptionMode === "openai-realtime"
+-              ? cloud?.startOpenAIRealtime(command.options, wire)
++              ? cloud?.startOpenAIRealtime(command.options, wire, command.openaiModel)
+               : speech.startStream(command.options, wire);
+           if (!start) return yield* fail("OpenAI realtime transcription is unavailable.");
+           const started = yield* start.pipe(Scope.provide(scope));
+diff --git a/apps/web/src/components/settings/CloudVoiceConfiguration.tsx b/apps/web/src/components/settings/CloudVoiceConfiguration.tsx
+index 50b9fee..c81cb43 100644
+--- a/apps/web/src/components/settings/CloudVoiceConfiguration.tsx
++++ b/apps/web/src/components/settings/CloudVoiceConfiguration.tsx
+@@ -16,6 +16,8 @@ import {
+   AuthProvidersManageScope,
+   AuthSettingsWriteScope,
+   CloudSpeechApiKey,
++  DEFAULT_OPENAI_VOICE_BASE_URL,
++  normalizeOpenAiVoiceBaseUrl,
+   DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
+   CLOUD_SPEECH_LABELS,
+   CLOUD_SPEECH_PROVIDER_NAMES,
+@@ -197,7 +199,22 @@ export function CloudVoiceConfiguration({
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState("");
+   const saved = AsyncResult.isSuccess(presence) ? presence.value?.[provider] : undefined;
+-  const existing = environment.serverConfig?.settings?.cloudSpeechCredentials?.[provider];
++  const configurable =
++    provider === "openai" &&
++    environment.serverConfig?.environment.capabilities.openAiVoiceConfiguration === true;
++  const [urlDraft, setUrlDraft] = useState<string>();
++  const credentials = environment.serverConfig?.settings?.cloudSpeechCredentials;
++  const savedUrl =
++    (configurable && AsyncResult.isSuccess(presence) && presence.value?.openaiBaseUrl) ||
++    (configurable && credentials?.openaiBaseUrl) ||
++    DEFAULT_OPENAI_VOICE_BASE_URL;
++  const baseUrl = normalizeOpenAiVoiceBaseUrl(
++    urlDraft?.trim() || (urlDraft === undefined ? savedUrl : DEFAULT_OPENAI_VOICE_BASE_URL),
++  );
++  const existing =
++    savedUrl === DEFAULT_OPENAI_VOICE_BASE_URL
++      ? credentials?.[provider]
++      : credentials?.openaiCustomKey;
+   const sources =
+     canUseReferences &&
+     hasFeatureFlag(environment.serverConfig, "secretProviders") &&
+@@ -225,8 +242,8 @@ export function CloudVoiceConfiguration({
+       reference.reference === credential.reference
+     );
+   const connected = canUse && prepared !== null;
+-  // Fixed providers edit the key only when nothing is saved or the device already uses them.
+-  const editingKey = canManage && saved !== undefined && (routed || active || !saved);
++  const editingKey =
++    canManage && saved !== undefined && (configurable || routed || active || !saved);
+   const keyReady = draft.trim() ? credential !== undefined : Boolean(saved);
+   // The model is chosen in voice settings once OpenRouter is set up; it starts at the default.
+   const destination = (): CloudDestination =>
+@@ -237,17 +254,39 @@ export function CloudVoiceConfiguration({
+           environmentId: id,
+           model: currentModel ?? DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
+         }
+-      : { kind: "cloud", provider: provider as "openai" | "xai", environmentId: id };
++      : {
++          kind: "cloud",
++          provider: provider as "openai" | "xai",
++          environmentId: id,
++          ...(configurable && baseUrl && baseUrl !== DEFAULT_OPENAI_VOICE_BASE_URL
++            ? { openaiBaseUrl: baseUrl }
++            : {}),
++        };
+   const enable = () => chooseAudioDestination(destination());
+-  const canSubmit = routed ? keyReady && (!active || keyChanged) : credential !== undefined;
++  const reuseSaved = configurable && !active && saved && !draft.trim() && savedUrl === baseUrl;
++  const canSubmit = routed
++    ? keyReady && (!active || keyChanged)
++    : reuseSaved ||
++      (credential !== undefined &&
++        (!configurable || (baseUrl !== undefined && (baseUrl === savedUrl || keyChanged))));
+ 
+   const saveKey = async (value: SettingsSecretValue | null, thenEnable: boolean) => {
+     if (!connected || !canManage || busy) return;
+     setError("");
+     setBusy(true);
+     try {
+-      const commit = thenEnable ? pendingCloudAudioChoice(destination()) : null;
+-      await runEnvironmentSpeech(setCloudSpeechKey(prepared, provider, value));
++      const commit =
++        thenEnable || (configurable && value !== null)
++          ? pendingCloudAudioChoice(destination())
++          : null;
++      await runEnvironmentSpeech(
++        setCloudSpeechKey(
++          prepared,
++          provider,
++          value,
++          configurable ? (value === null ? savedUrl : baseUrl) : undefined,
++        ),
++      );
+       refresh();
+       commit?.();
+       close();
+@@ -266,6 +305,32 @@ export function CloudVoiceConfiguration({
+ 
+   const keyField = (
+     <>
++      {configurable && (
++        <>
++          <Label htmlFor="voice-openai-base-url">{gt`Base URL`}</Label>
++          <Input
++            id="voice-openai-base-url"
++            type="url"
++            value={urlDraft ?? savedUrl}
++            placeholder={DEFAULT_OPENAI_VOICE_BASE_URL}
++            autoComplete="off"
++            spellCheck={false}
++            maxLength={2048}
++            disabled={busy}
++            onChange={(event) => {
++              setUrlDraft(event.target.value);
++              setError("");
++            }}
++          />
++          <p className="text-sm text-muted-foreground">
++            {!baseUrl
++              ? gt`Use an HTTPS URL without credentials, query parameters, or fragments. HTTP is allowed on localhost.`
++              : saved && baseUrl !== savedUrl
++                ? gt`Enter a new API key for this endpoint. The change applies to everyone using dictation on this server.`
++                : gt`Leave blank to use OpenAI. Live mode requires a compatible Realtime WebSocket endpoint.`}
++          </p>
++        </>
++      )}
+       {/* OpenRouter's sign-in divider names the key field instead. */}
+       {!routed && <Label htmlFor="voice-cloud-key">{gt`API key`}</Label>}
+       <div className="flex min-w-0 items-start gap-2">
+@@ -321,7 +386,7 @@ export function CloudVoiceConfiguration({
+         <p className="text-sm text-muted-foreground">
+           {gt`Updating the key keeps dictation enabled.`}
+         </p>
+-      ) : routed && saved ? (
++      ) : (routed || (configurable && savedUrl === baseUrl)) && saved ? (
+         <p className="text-sm text-muted-foreground">{gt`Leave blank to keep the saved key.`}</p>
+       ) : null}
+     </>
+@@ -346,9 +411,11 @@ export function CloudVoiceConfiguration({
+           <DialogDescription>
+             {remove
+               ? gt`Everyone using ${{ name }} for dictation on ${{ environment: environment.label }} will lose access.`
+-              : active && !routed
+-                ? gt`Anyone with dictation access to ${{ environment: environment.label }} can use this API key.`
+-                : cloudSpeechDisclosure(provider, environment.label, messages)}
++              : configurable && saved !== undefined
++                ? gt`${{ environment: environment.label }} sends audio and vocabulary hints, including project names, to ${{ endpoint: baseUrl ?? savedUrl }} as you speak in Live mode or after you stop recording.`
++                : active && !routed
++                  ? gt`Anyone with dictation access to ${{ environment: environment.label }} can use this API key.`
++                  : cloudSpeechDisclosure(provider, environment.label, messages)}
+           </DialogDescription>
+         </DialogHeader>
+         {!remove && (
+@@ -480,8 +547,8 @@ export function CloudVoiceConfiguration({
+                 </Button>
+               ) : null
+             ) : editingKey ? (
+-              <Button type="submit" form={formId} size="sm" disabled={busy || !credential}>
+-                {active ? gt`Save key` : gt`Save and enable`}
++              <Button type="submit" form={formId} size="sm" disabled={busy || !canSubmit}>
++                {active ? gt`Save key` : reuseSaved ? gt`Use saved key` : gt`Save and enable`}
+               </Button>
+             ) : saved && !active ? (
+               <Button
+diff --git a/apps/web/src/components/settings/OpenAiVoiceModels.tsx b/apps/web/src/components/settings/OpenAiVoiceModels.tsx
+new file mode 100644
+index 0000000..8430d57
+--- /dev/null
++++ b/apps/web/src/components/settings/OpenAiVoiceModels.tsx
+@@ -0,0 +1,255 @@
++import { CheckIcon, PencilIcon, PlusIcon, XIcon } from "lucide-react";
++import { T, useGT } from "gt-react";
++import { useState } from "react";
++import { OpenAiVoiceModelId, type EnvironmentId } from "@t3tools/contracts";
++
++import * as Schema from "effect/Schema";
++import { useOpenAiVoiceModels, type OpenAiVoiceModel } from "../../speech/openAiVoiceModels";
++import { Button } from "../ui/button";
++import { Checkbox } from "../ui/checkbox";
++import { Input } from "../ui/input";
++
++import { SettingsRow } from "./settingsLayout";
++import { useSearchableSetting } from "./settingsSearch";
++
++const validId = Schema.is(OpenAiVoiceModelId);
++
++function displayNameOf(model: OpenAiVoiceModel): string {
++  const name = model.name ?? "";
++  return name.trim() ? name : model.id;
++}
++
++/** One line on the OpenAI model the current transcription mode uses. */
++export function OpenAiVoiceModelSummary({
++  environmentId,
++  mode,
++}: {
++  readonly environmentId: EnvironmentId;
++  readonly mode: "after-recording" | "live";
++}) {
++  const gt = useGT();
++  const { afterRecording, live } = useOpenAiVoiceModels(environmentId);
++  const selected = mode === "live" ? live : afterRecording;
++  const display = displayNameOf(selected);
++  return (
++    <SettingsRow
++      title={gt({ context: "speech-to-text model setting" })`Model`}
++      description={
++        <span aria-live="polite">
++          {display}
++          {display !== selected.id ? (
++            <>
++              {" · "}
++              <code className="font-mono">{selected.id}</code>
++            </>
++          ) : null}
++        </span>
++      }
++    />
++  );
++}
++
++type Draft = { previousId?: string; model: OpenAiVoiceModel };
++
++export function OpenAiVoiceModelsSection({ environmentId }: { environmentId: EnvironmentId }) {
++  const gt = useGT();
++  const setting = useSearchableSetting();
++  const { models, afterRecording, live, select, save, remove } =
++    useOpenAiVoiceModels(environmentId);
++  const [search, setSearch] = useState("");
++  const [draft, setDraft] = useState<Draft | null>(null);
++  const needle = search.trim().toLowerCase();
++  const matching = models.filter((m) =>
++    [m.id, m.name].some((value) => value?.toLowerCase().includes(needle)),
++  );
++  const groups = [
++    {
++      mode: "after-recording",
++      label: gt`After recording`,
++      selected: afterRecording,
++      items: matching.filter((m) => m.afterRecording),
++    },
++    {
++      mode: "live",
++      label: gt({ context: "transcription while recording" })`Live`,
++      selected: live,
++      items: matching.filter((m) => m.live),
++    },
++  ] as const;
++  const id = draft?.model.id.trim() ?? "";
++  const error = !draft
++    ? null
++    : id && !validId(id)
++      ? gt`Use a model ID up to 160 characters long, starting with a letter or number.`
++      : id !== draft.previousId && models.some((m) => m.id === id)
++        ? gt`This model ID is already in use.`
++        : !draft.model.afterRecording && !draft.model.live
++          ? gt`Choose at least one supported mode.`
++          : null;
++  function update(patch: Partial<OpenAiVoiceModel>) {
++    if (draft) setDraft({ ...draft, model: { ...draft.model, ...patch } });
++  }
++  return (
++    <SettingsRow
++      {...setting("speech-models")}
++      title={gt`Models`}
++      description={gt`Choose a model for each mode. Custom models must support the selected endpoint’s transcription API.`}
++    >
++      <div className="mt-3 flex flex-wrap gap-2">
++        <Input
++          size="sm"
++          className="min-w-32 flex-1"
++          value={search}
++          aria-label={gt`Search models`}
++          placeholder={gt`Search models`}
++          onChange={(e) => setSearch(e.target.value)}
++        />
++        {!draft && (
++          <Button
++            size="sm"
++            variant="outline"
++            onClick={() => setDraft({ model: { id: "", afterRecording: true, live: false } })}
++          >
++            <PlusIcon />
++            <T>Add custom model</T>
++          </Button>
++        )}
++      </div>
++      {draft && (
++        <form
++          className="mt-2 grid gap-3 rounded-md border border-border p-3"
++          onSubmit={(e) => {
++            e.preventDefault();
++            if (!id || error) return;
++            const name = draft.model.name?.trim();
++            save(
++              {
++                id,
++                ...(name ? { name } : {}),
++                live: draft.model.live,
++                afterRecording: draft.model.afterRecording,
++              },
++              draft.previousId,
++            );
++            setDraft(null);
++            setSearch("");
++          }}
++        >
++          <label className="grid gap-1 text-sm">
++            <T>Model ID</T>
++            <Input
++              autoFocus
++              required
++              maxLength={160}
++              spellCheck={false}
++              value={draft.model.id}
++              onChange={(e) => update({ id: e.target.value })}
++            />
++          </label>
++          <label className="grid gap-1 text-sm">
++            <T>Display name (optional)</T>
++            <Input
++              value={draft.model.name ?? ""}
++              placeholder={id}
++              onChange={(e) => update({ name: e.target.value })}
++            />
++          </label>
++          <fieldset className="flex flex-wrap gap-4 text-sm">
++            <legend className="mb-1 text-muted-foreground">
++              <T>Supported modes</T>
++            </legend>
++            <label className="flex items-center gap-2">
++              <Checkbox
++                checked={draft.model.afterRecording}
++                onCheckedChange={(afterRecording) => update({ afterRecording })}
++              />
++              {groups[0].label}
++            </label>
++            <label className="flex items-center gap-2">
++              <Checkbox checked={draft.model.live} onCheckedChange={(live) => update({ live })} />
++              {groups[1].label}
++            </label>
++          </fieldset>
++          {error && (
++            <p role="alert" className="text-xs text-destructive">
++              {error}
++            </p>
++          )}
++          <div className="flex justify-end gap-2">
++            <Button type="button" size="sm" variant="ghost" onClick={() => setDraft(null)}>
++              <T>Cancel</T>
++            </Button>
++            <Button type="submit" size="sm" disabled={!id || !!error}>
++              {draft.previousId ? gt`Save` : gt`Add model`}
++            </Button>
++          </div>
++        </form>
++      )}
++      {!matching.length && (
++        <p className="mt-2 text-sm text-muted-foreground">
++          <T>No models match.</T>
++        </p>
++      )}
++      {groups.map((group) =>
++        !group.items.length ? null : (
++          <section key={group.mode} className="mt-4">
++            <h4 className="mb-1 text-xs font-medium text-muted-foreground">{group.label}</h4>
++            <div className="divide-y rounded-md border border-border">
++              {group.items.map((model) => {
++                const selected = group.selected.id === model.id;
++                const custom = models.indexOf(model) >= 2;
++                return (
++                  <div key={model.id} className="flex flex-wrap items-center gap-2 p-2">
++                    <div className="min-w-0 flex-1 break-all text-sm">
++                      {displayNameOf(model)}
++                      {model.name && model.name !== model.id && (
++                        <div className="font-mono text-xs text-muted-foreground">{model.id}</div>
++                      )}
++                    </div>
++                    <Button
++                      size="sm"
++                      variant="outline"
++                      disabled={selected}
++                      onClick={() => select(group.mode, model.id)}
++                    >
++                      {selected ? (
++                        <>
++                          <CheckIcon />
++                          <T>Selected</T>
++                        </>
++                      ) : (
++                        gt`Select`
++                      )}
++                    </Button>
++                    {custom && (
++                      <>
++                        <Button
++                          size="icon-micro"
++                          variant="ghost-muted"
++                          disabled={!!draft}
++                          aria-label={gt`Edit ${{ name: model.id }}`}
++                          onClick={() => setDraft({ previousId: model.id, model })}
++                        >
++                          <PencilIcon />
++                        </Button>
++                        <Button
++                          size="icon-micro"
++                          variant="ghost-muted"
++                          disabled={!!draft}
++                          aria-label={gt`Remove ${{ name: model.id }}`}
++                          onClick={() => remove(model.id)}
++                        >
++                          <XIcon />
++                        </Button>
++                      </>
++                    )}
++                  </div>
++                );
++              })}
++            </div>
++          </section>
++        ),
++      )}
++    </SettingsRow>
++  );
++}
+diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
+index ce5ce3b..9f03a67 100644
+--- a/apps/web/src/components/settings/VoiceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
+@@ -120,6 +120,7 @@ import { toastManager } from "../ui/toast";
+ import { MicrophoneOrderList } from "./MicrophoneOrderList";
+ import { MicrophoneTest } from "./MicrophoneTest";
+ import { CloudVoiceConfiguration, OpenRouterDictationModel } from "./CloudVoiceConfiguration";
++import { OpenAiVoiceModelSummary, OpenAiVoiceModelsSection } from "./OpenAiVoiceModels";
+ import { ModelBenchmarks, orderSpeechLanguages } from "./SpeechModelComparison";
+ import { languageLabel, SpeechLanguageSelect } from "./SpeechLanguageSelect";
+ import { filterSpeechModels, type SpeechModelSort } from "./speechModelBrowser";
+@@ -1463,6 +1464,9 @@ export function VoiceSettingsPanel() {
+   const chosenEnvironment = environments.find(
+     (environment) => environment.environmentId === destination.environmentId,
+   );
++  const openAiVoiceConfiguration =
++    destination.cloudProvider === "openai" &&
++    chosenEnvironment?.serverConfig?.environment.capabilities.openAiVoiceConfiguration === true;
+   const chosenUnsupported =
+     !destination.cloudProvider &&
+     chosenEnvironment?.serverConfig != null &&
+@@ -1518,7 +1522,8 @@ export function VoiceSettingsPanel() {
+           model || destination.cloudProvider || destination.device
+             ? undefined
+             : "voice-transcription-destination",
+-        "speech-models": prepared ? undefined : "voice-transcription-destination",
++        "speech-models":
++          prepared || openAiVoiceConfiguration ? undefined : "voice-transcription-destination",
+         "speech-hardware": prepared && model ? undefined : "voice-transcription-destination",
+         "speech-streaming": hasTranscriptionDestination
+           ? undefined
+@@ -1728,7 +1733,9 @@ export function VoiceSettingsPanel() {
+             }
+           />
+         )}
+-        {prepared ? (
++        {destination.cloudProvider === "openai" && destination.environmentId ? (
++          <OpenAiVoiceModelSummary environmentId={destination.environmentId} mode={mode} />
++        ) : prepared ? (
+           <SpeechModelSummaryRow
+             prepared={prepared}
+             language={settings.speechLanguage}
+@@ -1968,7 +1975,14 @@ export function VoiceSettingsPanel() {
+             />
+             {prepared ? <SpeechEngineRows prepared={prepared} catalog={catalog} /> : null}
+           </AdvancedGroup>
+-          {prepared && modelStatus ? (
++          {openAiVoiceConfiguration && destination.environmentId ? (
++            <AdvancedGroup title={gt`Models`}>
++              <OpenAiVoiceModelsSection
++                key={destination.environmentId}
++                environmentId={destination.environmentId}
++              />
++            </AdvancedGroup>
++          ) : prepared && modelStatus ? (
+             <AdvancedGroup title={gt`Models`}>
+               <SpeechModelBrowser
+                 key={prepared.environmentId}
+diff --git a/apps/web/src/speech/browserVoiceInput.ts b/apps/web/src/speech/browserVoiceInput.ts
+index 00f5c9e..6b2fdd8 100644
+--- a/apps/web/src/speech/browserVoiceInput.ts
++++ b/apps/web/src/speech/browserVoiceInput.ts
+@@ -21,6 +21,7 @@ import type { CloudSpeechModelId, CloudSpeechProvider } from "@t3tools/contracts
+ import * as Schema from "effect/Schema";
+ 
+ import { readAppleSpeechLocales, resolveAppleSpeechLocale } from "./appleSpeech";
++import { approvedOpenAiEndpoint } from "./voiceConsent";
+ import { createBrowserPcmCapture } from "./browserPcmCapture";
+ import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
+ import { msg } from "gt-react";
+@@ -31,7 +32,7 @@ const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
+ export function createBrowserVoiceInputPlatform(input: {
+   readonly prepared: PreparedConnection;
+   readonly cloudProvider?: CloudSpeechProvider | undefined;
+-  /** The exact OpenRouter model the grant names; required with that provider. */
++  readonly openaiModel?: string | undefined;
+   readonly cloudModel?: CloudSpeechModelId | undefined;
+   readonly hasAudioConsent: () => boolean;
+   readonly getTranscriptionOptions: () => SpeechTranscriptionOptions;
+@@ -102,6 +103,7 @@ export function createBrowserVoiceInputPlatform(input: {
+         options: recordingOptions,
+         audioEncoding,
+         transcriptionMode,
++        openaiModel: transcriptionMode ? input.openaiModel : undefined,
+         partialText: input.getPartialText?.() ?? true,
+         signal: options.signal,
+         onText: input.onText,
+@@ -115,7 +117,11 @@ export function createBrowserVoiceInputPlatform(input: {
+           message: m(msg("Choose an OpenRouter model in Settings → Voice.")),
+         });
+       await runEnvironmentSpeech(
+-        requireCloudSpeechKey(input.prepared, input.cloudProvider),
++        requireCloudSpeechKey(
++          input.prepared,
++          input.cloudProvider,
++          input.cloudProvider === "openai" ? approvedOpenAiEndpoint() : undefined,
++        ),
+         options,
+       );
+       throwIfVoiceTranscriptionAborted(options.signal);
+diff --git a/apps/web/src/speech/openAiVoiceModels.test.ts b/apps/web/src/speech/openAiVoiceModels.test.ts
+new file mode 100644
+index 0000000..17bc2cd
+--- /dev/null
++++ b/apps/web/src/speech/openAiVoiceModels.test.ts
+@@ -0,0 +1,22 @@
++import type { ClientSettings } from "@t3tools/contracts";
++import { expect, it } from "vite-plus/test";
++import { voiceModelChoices } from "./openAiVoiceModels";
++
++it("keeps separate selections and falls back when a model becomes unavailable", () => {
++  let saved: ClientSettings["openAiVoiceModels"][string] | undefined;
++  const read = () =>
++    voiceModelChoices(saved, (next) => {
++      saved = next;
++    });
++  const custom = { id: "proxy/voice", afterRecording: true, live: true };
++  read().save(custom);
++  read().select("live", custom.id);
++  expect(read().afterRecording.id).toBe("gpt-transcribe");
++  expect(read().live.id).toBe(custom.id);
++  read().select("after-recording", custom.id);
++  read().save({ ...custom, id: "renamed", live: false }, custom.id);
++  expect(read().afterRecording.id).toBe("renamed");
++  expect(read().live.id).toBe("gpt-live-transcribe");
++  read().remove("renamed");
++  expect(read().afterRecording.id).toBe("gpt-transcribe");
++});
+diff --git a/apps/web/src/speech/openAiVoiceModels.ts b/apps/web/src/speech/openAiVoiceModels.ts
+new file mode 100644
+index 0000000..6ee8a4a
+--- /dev/null
++++ b/apps/web/src/speech/openAiVoiceModels.ts
+@@ -0,0 +1,75 @@
++import type { ClientSettings, EnvironmentId } from "@t3tools/contracts";
++import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
++import { useEnvironment } from "../state/environments";
++
++type Preferences = ClientSettings["openAiVoiceModels"][string];
++export type OpenAiVoiceModel = Preferences["custom"][number];
++const batch: OpenAiVoiceModel = {
++  id: "gpt-transcribe",
++  name: "GPT Transcribe",
++  afterRecording: true,
++  live: false,
++};
++const realtime: OpenAiVoiceModel = {
++  id: "gpt-live-transcribe",
++  name: "GPT Live Transcribe",
++  afterRecording: false,
++  live: true,
++};
++
++export function useOpenAiVoiceModels(environmentId: EnvironmentId | null) {
++  const enabled =
++    useEnvironment(environmentId)?.serverConfig?.environment.capabilities
++      .openAiVoiceConfiguration === true;
++  const all = useClientSettings().openAiVoiceModels;
++  return voiceModelChoices(
++    enabled && environmentId ? all[environmentId] : undefined,
++    (next) => {
++      if (enabled && environmentId)
++        void updateClientSettings({ openAiVoiceModels: { ...all, [environmentId]: next } });
++    },
++    enabled,
++  );
++}
++
++export function voiceModelChoices(
++  saved: Preferences | undefined,
++  persist: (next: Preferences) => void,
++  enabled = true,
++) {
++  const current = saved ?? {
++    custom: [],
++    afterRecording: batch.id,
++    live: realtime.id,
++  };
++  const models = [batch, realtime, ...current.custom];
++  const afterRecording =
++    models.find((m) => m.afterRecording && m.id === current.afterRecording) ?? batch;
++  const live = models.find((m) => m.live && m.id === current.live) ?? realtime;
++  function change(previousId: string | undefined, model?: OpenAiVoiceModel) {
++    const custom = current.custom.filter((m) => m.id !== previousId);
++    if (model) custom.push(model);
++    persist({
++      custom,
++      afterRecording:
++        afterRecording.id !== previousId
++          ? afterRecording.id
++          : model?.afterRecording
++            ? model.id
++            : batch.id,
++      live: live.id !== previousId ? live.id : model?.live ? model.id : realtime.id,
++    });
++  }
++  return {
++    models,
++    afterRecording,
++    live,
++    enabled,
++    select(mode: "after-recording" | "live", id: string) {
++      const field = mode === "live" ? "live" : "afterRecording";
++      if (models.some((m) => m.id === id && m[field])) persist({ ...current, [field]: id });
++    },
++    save: (model: OpenAiVoiceModel, previousId?: string) => change(previousId, model),
++    remove: (id: string) => change(id),
++  };
++}
+diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.ts b/apps/web/src/speech/useEnvironmentSpeechInput.ts
+index 5b1916f..b75ce17 100644
+--- a/apps/web/src/speech/useEnvironmentSpeechInput.ts
++++ b/apps/web/src/speech/useEnvironmentSpeechInput.ts
+@@ -36,6 +36,7 @@ import { useIsClientHostEnvironment } from "../state/clientHostEnvironment";
+ import { useEnvironment, usePrimaryEnvironmentId } from "../state/environments";
+ import { useEnvironmentScope, usePreparedConnection } from "../state/session";
+ import { useAppleSpeechLocales } from "./appleSpeech";
++import { useOpenAiVoiceModels } from "./openAiVoiceModels";
+ import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
+ import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
+ import { chooseAudioDestination, useAudioChoice } from "./voiceConsent";
+@@ -192,7 +193,10 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+   const onDevice = destination.onDevice === true;
+   const grantId = destination.grantId;
+   const cloudProvider = destination.cloudProvider;
+-  const cloudModel = destination.cloudModel;
++  const openAi = useOpenAiVoiceModels(
++    cloudProvider === "openai" ? destination.environmentId : null,
++  );
++  const cloudModel = openAi.enabled ? openAi.afterRecording.id : destination.cloudModel;
+   const draftCapabilities = useEnvironment(input.environmentId)?.serverConfig?.environment
+     .capabilities;
+   const originatingConnection = Option.getOrNull(usePreparedConnection(input.environmentId));
+@@ -233,6 +237,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+     onDevice,
+     cloudProvider,
+     cloudModel,
++    openaiModel: openAi.enabled ? openAi.live.id : undefined,
+     openAiRealtimeTranscription: destination.openAiRealtimeTranscription,
+   });
+   const snapshot = useVoiceInputSessionSnapshot(session);
+diff --git a/apps/web/src/speech/voiceConsent.ts b/apps/web/src/speech/voiceConsent.ts
+index 2e7809b..902411b 100644
+--- a/apps/web/src/speech/voiceConsent.ts
++++ b/apps/web/src/speech/voiceConsent.ts
+@@ -88,6 +88,15 @@ export function pendingCloudAudioChoice(
+   };
+ }
+ 
++export function approvedOpenAiEndpoint() {
++  const choice = readChoice();
++  const grant = activeChoice(choice, readSaveMarker(pendingGrant(choice)?.id));
++  const target = grant && grant !== "off" ? grant.destination : null;
++  return target?.kind === "cloud" && target.provider === "openai"
++    ? target.openaiBaseUrl
++    : undefined;
++}
++
+ // Bind this recording to this act of consent, even if the user later reselects the same destination.
+ export function bindAudioGrant(id: string) {
+   try {
+diff --git a/apps/web/src/speech/voiceInputSession.ts b/apps/web/src/speech/voiceInputSession.ts
+index 6fb68aa..50193ab 100644
+--- a/apps/web/src/speech/voiceInputSession.ts
++++ b/apps/web/src/speech/voiceInputSession.ts
+@@ -89,6 +89,7 @@ type SessionKey = {
+   readonly prepared: PreparedConnection | null;
+   readonly grantId: string;
+   readonly cloudProvider: CloudSpeechProvider | undefined;
++  readonly openaiModel?: string | undefined;
+   readonly openAiRealtimeTranscription: boolean | undefined;
+   readonly cloudModel: CloudSpeechModelId | undefined;
+ };
+@@ -203,6 +204,7 @@ export class VoiceInputSession {
+           cloudProvider: key.cloudProvider,
+           openAiRealtimeTranscription: key.openAiRealtimeTranscription,
+           cloudModel: key.cloudModel,
++          openaiModel: key.openaiModel,
+           onText: (preview) => {
+             if (!this.disposed) this.publishActivity({ ...this.activity, preview });
+           },
+@@ -429,6 +431,7 @@ function sameKey(session: VoiceInputSession, key: SessionKey): boolean {
+     session.key.grantId === key.grantId &&
+     session.key.cloudProvider === key.cloudProvider &&
+     session.key.openAiRealtimeTranscription === key.openAiRealtimeTranscription &&
++    session.key.openaiModel === key.openaiModel &&
+     session.key.cloudModel === key.cloudModel
+   );
+ }
+@@ -469,10 +472,11 @@ export function useRetainedVoiceInputSession(input: {
+   readonly grantId: string | null;
+   readonly onDevice?: boolean | undefined;
+   readonly cloudProvider?: CloudSpeechProvider | undefined;
++  readonly openaiModel?: string | undefined;
+   readonly openAiRealtimeTranscription?: boolean | undefined;
+   readonly cloudModel?: CloudSpeechModelId | undefined;
+ }): VoiceInputSession | null {
+-  const { grantId, cloudProvider, cloudModel, openAiRealtimeTranscription } = input;
++  const { grantId, cloudProvider, cloudModel, openaiModel, openAiRealtimeTranscription } = input;
+   const prepared = input.onDevice ? null : input.prepared;
+   const ready = (input.onDevice === true || prepared !== null) && grantId !== null;
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retains the shared recording session for this destination while mounted
+@@ -483,12 +487,28 @@ export function useRetainedVoiceInputSession(input: {
+       grantId,
+       cloudProvider,
+       cloudModel,
++      openaiModel,
+       openAiRealtimeTranscription,
+     });
+-  }, [ready, prepared, grantId, cloudProvider, cloudModel, openAiRealtimeTranscription]);
++  }, [
++    ready,
++    prepared,
++    grantId,
++    cloudProvider,
++    cloudModel,
++    openaiModel,
++    openAiRealtimeTranscription,
++  ]);
+   return useSyncExternalStore(subscribeRegistry, () =>
+     ready && grantId
+-      ? findSession({ prepared, grantId, cloudProvider, cloudModel, openAiRealtimeTranscription })
++      ? findSession({
++          prepared,
++          grantId,
++          cloudProvider,
++          cloudModel,
++          openaiModel,
++          openAiRealtimeTranscription,
++        })
+       : null,
+   );
+ }
+diff --git a/packages/client-runtime/src/voice-input/environment.test.ts b/packages/client-runtime/src/voice-input/environment.test.ts
+index db75b5d..a60fe2d 100644
+--- a/packages/client-runtime/src/voice-input/environment.test.ts
++++ b/packages/client-runtime/src/voice-input/environment.test.ts
+@@ -17,6 +17,9 @@ import * as RpcHttp from "../rpc/http.ts";
+ import {
+   finishOpenRouterSignIn,
+   installEnvironmentSpeechModel,
++  requireCloudSpeechKey,
++  setCloudSpeechKey,
++  transcribeCloudPcm,
+   startSpeechSynthesis,
+   transcribeEnvironmentPcm,
+ } from "./environment.ts";
+@@ -137,6 +140,49 @@ describe("startSpeechSynthesis", () => {
+   );
+ });
+ 
++it.effect("keeps the OpenAI endpoint on the key request and sends the batch model separately", () =>
++  Effect.gen(function* () {
++    const requests: Request[] = [];
++    const http = RpcHttp.layerRemoteHttpClient((input, init) => {
++      requests.push(new Request(input, init));
++      return Promise.resolve(
++        requests.length === 1
++          ? new Response(null, { status: 204 })
++          : Response.json({ text: "hello" }),
++      );
++    });
++    const baseUrl = "https://voice.example.test/v1";
++    yield* setCloudSpeechKey(SPEECH_PREPARED, "openai", "test-key", baseUrl).pipe(
++      Effect.provide(http),
++    );
++    yield* transcribeCloudPcm(
++      SPEECH_PREPARED,
++      "openai",
++      new Uint8Array(4),
++      DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
++      () => true,
++      "custom-batch",
++    ).pipe(Effect.provide(http));
++    expect(yield* Effect.promise(() => requests[0]!.json())).toEqual({ key: "test-key", baseUrl });
++    expect(requests[1]!.url).toBe(
++      "https://environment.example.test/api/voice/cloud/openai/transcribe?model=custom-batch",
++    );
++  }),
++);
++
++it.effect("requires a new choice before sending audio to another OpenAI endpoint", () =>
++  Effect.gen(function* () {
++    const openaiBaseUrl = "https://voice.example.test/v1";
++    const http = RpcHttp.layerRemoteHttpClient(() =>
++      Promise.resolve(Response.json({ openai: true, xai: false, openaiBaseUrl })),
++    );
++    yield* requireCloudSpeechKey(SPEECH_PREPARED, "openai").pipe(Effect.provide(http), Effect.flip);
++    yield* requireCloudSpeechKey(SPEECH_PREPARED, "openai", openaiBaseUrl).pipe(
++      Effect.provide(http),
++    );
++  }),
++);
++
+ describe("transcribeEnvironmentPcm", () => {
+   const s16le = new Uint8Array(new Int16Array([16384, -32768]).buffer);
+   it.effect.each([
+diff --git a/packages/client-runtime/src/voice-input/environment.ts b/packages/client-runtime/src/voice-input/environment.ts
+index 1cc938a..86d506d 100644
+--- a/packages/client-runtime/src/voice-input/environment.ts
++++ b/packages/client-runtime/src/voice-input/environment.ts
+@@ -106,17 +106,25 @@ export const getCloudSpeechModels = (prepared: PreparedConnection) =>
+ export const requireCloudSpeechKey = (
+   prepared: PreparedConnection,
+   provider: CloudSpeechProvider,
++  approvedBaseUrl?: string,
+ ) =>
+   getCloudSpeechKeys(prepared).pipe(
+     Effect.flatMap((keys) =>
+-      keys[provider]
+-        ? Effect.void
+-        : Effect.fail(
++      provider === "openai" && keys.openaiBaseUrl !== approvedBaseUrl
++        ? Effect.fail(
+             new VoiceTranscriptionError({
+               code: "unavailable",
+-              message: new CloudSpeechError({ provider, reason: "missing-key" }).message,
++              message: "The OpenAI endpoint changed. Select OpenAI again in Settings → Voice.",
+             }),
+-          ),
++          )
++        : keys[provider]
++          ? Effect.void
++          : Effect.fail(
++              new VoiceTranscriptionError({
++                code: "unavailable",
++                message: new CloudSpeechError({ provider, reason: "missing-key" }).message,
++              }),
++            ),
+     ),
+   );
+ 
+@@ -124,6 +132,7 @@ export const setCloudSpeechKey = (
+   prepared: PreparedConnection,
+   provider: CloudSpeechProvider,
+   key: SettingsSecretValue | null,
++  baseUrl?: string,
+ ) =>
+   request({
+     group: "voice",
+@@ -134,7 +143,10 @@ export const setCloudSpeechKey = (
+       client.setCloudKey({
+         headers,
+         params: { provider },
+-        payload: { key: typeof key === "string" ? Redacted.make(key) : key },
++        payload: {
++          key: typeof key === "string" ? Redacted.make(key) : key,
++          ...(baseUrl !== undefined ? { baseUrl } : {}),
++        },
+       }),
+   });
+ 
+diff --git a/packages/client-runtime/src/voice-input/stream.test.ts b/packages/client-runtime/src/voice-input/stream.test.ts
+index 04b14ef..f338ae1 100644
+--- a/packages/client-runtime/src/voice-input/stream.test.ts
++++ b/packages/client-runtime/src/voice-input/stream.test.ts
+@@ -24,6 +24,7 @@ function connect(
+   wire: {
+     readonly audioEncoding?: "pcm16";
+     readonly partialText?: boolean;
++    readonly openaiModel?: string;
+     readonly transcriptionMode?: "openai-realtime";
+   } = {},
+ ) {
+@@ -85,6 +86,7 @@ it("drains ordered PCM before finishing and replaces tentative hypotheses", asyn
+ it("receives realtime text without advancing the audio acknowledgement window", async () => {
+   const { socket, stream, onText } = connect(undefined, undefined, {
+     transcriptionMode: "openai-realtime",
++    openaiModel: "custom-live",
+   });
+   stream.feed(new Float32Array([0.1]));
+   stream.feed(new Float32Array([0.2]));
+diff --git a/packages/client-runtime/src/voice-input/stream.ts b/packages/client-runtime/src/voice-input/stream.ts
+index 4f2a3f1..7473b00 100644
+--- a/packages/client-runtime/src/voice-input/stream.ts
++++ b/packages/client-runtime/src/voice-input/stream.ts
+@@ -21,6 +21,7 @@ export function openSpeechStream(input: {
+   readonly audioEncoding?: SpeechAudioEncoding;
+   /** False asks the environment to acknowledge audio without transcript text. */
+   readonly partialText?: boolean;
++  readonly openaiModel?: string | undefined;
+   readonly transcriptionMode?: "openai-realtime" | undefined;
+   readonly signal: AbortSignal;
+   readonly canSend: () => boolean;
+@@ -92,6 +93,7 @@ export function openSpeechStream(input: {
+           type: "start",
+           options: input.options,
+           ...(input.audioEncoding === "pcm16" ? { audioEncoding: "pcm16" } : {}),
++          ...(input.openaiModel ? { openaiModel: input.openaiModel } : {}),
+           ...(input.transcriptionMode ? { transcriptionMode: input.transcriptionMode } : {}),
+           ...(input.partialText === false ? { partialText: false } : {}),
+         }),
+diff --git a/packages/contracts/src/environment.ts b/packages/contracts/src/environment.ts
+index 505635d..e9ee6a0 100644
+--- a/packages/contracts/src/environment.ts
++++ b/packages/contracts/src/environment.ts
+@@ -92,6 +92,7 @@ export const ServerSelfUpdateCapability = Schema.Literals([
+ export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
+ 
+ export const ExecutionEnvironmentCapabilities = Schema.Struct({
++  openAiVoiceConfiguration: Schema.optionalKey(Schema.Boolean),
+   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+   connectionProbe: Schema.optionalKey(Schema.Boolean),
+   /** A DPoP session from a pairing link renews at /oauth/token; pair with a bearer where absent. */
+diff --git a/packages/contracts/src/environmentHttp.ts b/packages/contracts/src/environmentHttp.ts
+index ef75e58..8aa68a3 100644
+--- a/packages/contracts/src/environmentHttp.ts
++++ b/packages/contracts/src/environmentHttp.ts
+@@ -71,7 +71,8 @@ import {
+   CloudSpeechApiKey,
+   CloudSpeechError,
+   CloudSpeechKeys,
+-  CloudSpeechModelId,
++  OpenAiVoiceBaseUrl,
++  OpenAiVoiceModelId,
+   CloudSpeechModels,
+   CloudSpeechProvider,
+   OpenRouterSignIn,
+@@ -992,12 +993,13 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
+       headers: OptionalBearerHeaders,
+       params: Schema.Struct({ provider: CloudSpeechProvider }),
+       payload: Schema.Struct({
++        baseUrl: Schema.optionalKey(OpenAiVoiceBaseUrl),
+         key: Schema.NullOr(
+           Schema.Union([Schema.RedactedFromValue(CloudSpeechApiKey), SecretReference]),
+         ),
+       }),
+       success: HttpApiSchema.NoContent,
+-      error: EnvironmentScopedOperationErrors,
++      error: [...EnvironmentScopedOperationErrors, EnvironmentRequestInvalidError],
+     }).middleware(EnvironmentAuthenticatedAuth),
+   )
+   .add(
+@@ -1038,7 +1040,7 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
+     HttpApiEndpoint.post("transcribeCloud", "/api/voice/cloud/:provider/transcribe", {
+       headers: OptionalBearerHeaders,
+       params: Schema.Struct({ provider: CloudSpeechProvider }),
+-      query: Schema.Struct({ model: Schema.optionalKey(CloudSpeechModelId) }),
++      query: Schema.Struct({ model: Schema.optionalKey(OpenAiVoiceModelId) }),
+       payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+       success: EnvironmentSpeechTranscriptionResult,
+       error: [
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 0ee8954..25f7e06 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -65,6 +65,7 @@ import {
+ import { PullRequestMergeMethod } from "./pullRequest.ts";
+ import {
+   CloudSpeechModelId,
++  OpenAiVoiceBaseUrl,
+   SpeechAcceleration,
+   SpeechCorrectionCue,
+   SpeechCustomWords,
+@@ -404,6 +405,22 @@ export type ModelPreferences = {
+ export const VoiceShortcutMode = Schema.Literals(["auto", "hold", "toggle"]);
+ export type VoiceShortcutMode = typeof VoiceShortcutMode.Type;
+ 
++const OpenAiVoiceModels = Schema.Record(
++  Schema.String,
++  Schema.Struct({
++    afterRecording: Schema.String,
++    live: Schema.String,
++    custom: Schema.Array(
++      Schema.Struct({
++        id: Schema.String,
++        name: Schema.optionalKey(Schema.String),
++        afterRecording: Schema.Boolean,
++        live: Schema.Boolean,
++      }),
++    ),
++  }),
++);
++
+ export const SpeechTranscriptionMode = Schema.Literals(["after-recording", "live"]);
+ 
+ export const VoiceMicrophoneEntry = Schema.Union([
+@@ -422,6 +439,7 @@ export const VoiceTranscriptionDestination = Schema.Union([
+     kind: Schema.Literal("cloud"),
+     environmentId: EnvironmentId,
+     provider: Schema.Literals(["openai", "xai", "elevenlabs"]),
++    openaiBaseUrl: Schema.optionalKey(OpenAiVoiceBaseUrl),
+   }),
+   Schema.Struct({
+     kind: Schema.Literal("cloud"),
+@@ -627,6 +645,7 @@ export const ClientSettingsSchema = Schema.Struct({
+   speechCustomWords: SpeechCustomWords.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+   speechSilenceFiltering: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+   speechStreaming: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
++  openAiVoiceModels: OpenAiVoiceModels.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+   speechTranscriptionMode: SpeechTranscriptionMode.pipe(
+     Schema.withDecodingDefault(Effect.succeed("after-recording")),
+   ),
+@@ -1451,6 +1470,9 @@ const CloudSpeechCredential = SettingsSecretValue.pipe(
+ );
+ export const CloudSpeechCredentials = Schema.Struct({
+   openai: CloudSpeechCredential,
++  // The voice key endpoint owns this pair. Generic settings patches expose only the official key.
++  openaiBaseUrl: Schema.optionalKey(OpenAiVoiceBaseUrl),
++  openaiCustomKey: Schema.optionalKey(SettingsSecretValue),
+   xai: CloudSpeechCredential,
+   openrouter: CloudSpeechCredential,
+   elevenlabs: CloudSpeechCredential,
+@@ -2126,6 +2148,7 @@ export const ServerSettingsOperation = Schema.Literals([
+   "remove-secret",
+   "remove-stale-secret",
+   "write-secret",
++  "bind-openai-voice-key",
+   "write-secret-provider",
+   "write-file",
+   "prepare-directory",
+@@ -2560,6 +2583,7 @@ export const ClientSettingsPatch = Schema.Struct({
+   speechCustomWords: Schema.optionalKey(SpeechCustomWords),
+   speechSilenceFiltering: Schema.optionalKey(Schema.Boolean),
+   speechStreaming: Schema.optionalKey(Schema.Boolean),
++  openAiVoiceModels: Schema.optionalKey(OpenAiVoiceModels),
+   speechTranscriptionMode: Schema.optionalKey(SpeechTranscriptionMode),
+   speechRemoveFillerWords: Schema.optionalKey(Schema.Boolean),
+   speechPostProcessingPrompt: Schema.optionalKey(SpeechPostProcessingPromptSettings),
+diff --git a/packages/contracts/src/speech.ts b/packages/contracts/src/speech.ts
+index 27626ff..b42298c 100644
+--- a/packages/contracts/src/speech.ts
++++ b/packages/contracts/src/speech.ts
+@@ -10,6 +10,32 @@ export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
+ );
+ 
+ export const CloudSpeechProvider = Schema.Literals(["openai", "xai", "openrouter", "elevenlabs"]);
++export const DEFAULT_OPENAI_VOICE_BASE_URL = "https://api.openai.com/v1";
++
++export function normalizeOpenAiVoiceBaseUrl(value: string): string | undefined {
++  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
++  if (value.length > 2048 || !authority || authority.includes("@") || /[\s\\?#]/u.test(value))
++    return undefined;
++  try {
++    const url = new URL(value);
++    const loopback =
++      url.hostname === "localhost" ||
++      url.hostname === "[::1]" ||
++      /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
++    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return undefined;
++    return url.origin + url.pathname.replace(/\/+$/, "");
++  } catch {
++    return undefined;
++  }
++}
++
++export const OpenAiVoiceBaseUrl = Schema.String.check(
++  Schema.makeFilter((value) => normalizeOpenAiVoiceBaseUrl(value) !== undefined),
++);
++export const OpenAiVoiceModelId = Schema.String.check(
++  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/),
++);
++
+ export type CloudSpeechProvider = typeof CloudSpeechProvider.Type;
+ export const CLOUD_SPEECH_LABELS = {
+   openai: "OpenAI",
+@@ -26,6 +52,7 @@ export const CLOUD_SPEECH_PROVIDER_NAMES = {
+ /** Servers that predate OpenRouter report only the first two providers. */
+ export const CloudSpeechKeys = Schema.Struct({
+   openai: Schema.Boolean,
++  openaiBaseUrl: Schema.optionalKey(OpenAiVoiceBaseUrl),
+   xai: Schema.Boolean,
+   openrouter: Schema.optionalKey(Schema.Boolean),
+   elevenlabs: Schema.optionalKey(Schema.Boolean),
+@@ -418,6 +445,7 @@ export const SpeechStreamCommand = Schema.Union([
+   Schema.Struct({
+     type: Schema.Literal("start"),
+     transcriptionMode: Schema.optionalKey(Schema.Literal("openai-realtime")),
++    openaiModel: Schema.optionalKey(OpenAiVoiceModelId),
+     options: SpeechTranscriptionOptions,
+     audioEncoding: SpeechAudioEncoding.pipe(
+       Schema.withDecodingDefault(Effect.succeed("float32" as const)),
