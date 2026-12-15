@@ -1402,7 +1402,7 @@ index 0000000..6ee8a4a
 +  };
 +}
 diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.ts b/apps/web/src/speech/useEnvironmentSpeechInput.ts
-index 5b1916f..b75ce17 100644
+index 5b1916f..fbd1f3d 100644
 --- a/apps/web/src/speech/useEnvironmentSpeechInput.ts
 +++ b/apps/web/src/speech/useEnvironmentSpeechInput.ts
 @@ -36,6 +36,7 @@ import { useIsClientHostEnvironment } from "../state/clientHostEnvironment";
@@ -1413,26 +1413,46 @@ index 5b1916f..b75ce17 100644
  import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
  import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
  import { chooseAudioDestination, useAudioChoice } from "./voiceConsent";
-@@ -192,7 +193,10 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+@@ -155,6 +156,7 @@ export function useVoiceTranscriptionDestination() {
+   const canDictate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+   const cloud = grant?.destination.kind === "cloud" ? grant.destination : undefined;
+   const provider = cloud?.provider;
++  const openAi = useOpenAiVoiceModels(provider === "openai" ? environmentId : null);
+   const model = cloud?.provider === "openrouter" ? cloud.model : undefined;
+   const supported =
+     environment?.serverConfig?.environment.capabilities[
+@@ -175,6 +177,7 @@ export function useVoiceTranscriptionDestination() {
+       ? { openAiRealtimeTranscription: true }
+       : {}),
+     ...(model ? { cloudModel: model } : {}),
++    ...(openAi.enabled ? { cloudModel: openAi.afterRecording.id, openaiModel: openAi.live.id } : {}),
+     grantId: grant?.id ?? null,
+     label: device
+       ? APPLE_SPEECH_LABEL
+@@ -192,7 +195,6 @@ export function useEnvironmentSpeechInput(input: HookInput) {
    const onDevice = destination.onDevice === true;
    const grantId = destination.grantId;
    const cloudProvider = destination.cloudProvider;
 -  const cloudModel = destination.cloudModel;
-+  const openAi = useOpenAiVoiceModels(
-+    cloudProvider === "openai" ? destination.environmentId : null,
-+  );
-+  const cloudModel = openAi.enabled ? openAi.afterRecording.id : destination.cloudModel;
    const draftCapabilities = useEnvironment(input.environmentId)?.serverConfig?.environment
      .capabilities;
    const originatingConnection = Option.getOrNull(usePreparedConnection(input.environmentId));
-@@ -233,6 +237,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
-     onDevice,
-     cloudProvider,
-     cloudModel,
-+    openaiModel: openAi.enabled ? openAi.live.id : undefined,
-     openAiRealtimeTranscription: destination.openAiRealtimeTranscription,
-   });
+@@ -227,14 +229,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+     setSetup(INITIAL_SETUP);
+   }
+ 
+-  const session = useRetainedVoiceInputSession({
+-    prepared,
+-    grantId,
+-    onDevice,
+-    cloudProvider,
+-    cloudModel,
+-    openAiRealtimeTranscription: destination.openAiRealtimeTranscription,
+-  });
++  const session = useRetainedVoiceInputSession(destination);
    const snapshot = useVoiceInputSessionSnapshot(session);
+   const owns = snapshot.target?.ownerKey === input.ownerKey;
+   const activity = useVoiceInputSessionActivity(
 diff --git a/apps/web/src/speech/voiceConsent.ts b/apps/web/src/speech/voiceConsent.ts
 index 2e7809b..902411b 100644
 --- a/apps/web/src/speech/voiceConsent.ts
