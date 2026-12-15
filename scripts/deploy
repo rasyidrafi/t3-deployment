@@ -7,7 +7,7 @@ export T3_WEB_TAG=latest
 node scripts/production-config.mjs --preflight
 scripts/verify
 candidate=$(docker image inspect --format '{{.Id}}' t3-deployment-web:candidate)
-docker run --rm --entrypoint cat "$candidate" /srv/version.json | cmp - .upstream/.t3-source.json
+docker run --rm --entrypoint cat "$candidate" /srv/version.json | cmp - .upstream/.web-version.json
 
 # Retain the database and Alchemy state as they were before this release.
 umask 077

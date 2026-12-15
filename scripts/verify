@@ -33,5 +33,5 @@ export POSTGRES_PASSWORD=unused
 export T3_WEB_TAG=candidate
 scripts/load-web
 docker run --rm --entrypoint caddy t3-deployment-web:candidate validate --config /etc/caddy/Caddyfile
-docker run --rm --entrypoint cat t3-deployment-web:candidate /srv/version.json | cmp - .upstream/.t3-source.json
+docker run --rm --entrypoint cat t3-deployment-web:candidate /srv/version.json | cmp - .upstream/.web-version.json
 echo "Verified web image, relay, and migrations."

@@ -11,3 +11,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 gh run download "$run" --name "web-$sha" --dir "$tmp"
 docker load -i "$tmp/web.tar.gz"
+docker run --rm --entrypoint cat t3-deployment-web:candidate /srv/version.json > "$tmp/version.json"
+node -e '
+  const source = require("./.upstream/.t3-source.json");
+  const web = require(process.argv[1]);
+  if (web.revision !== source.revision || web.version.replace(/-deployment\.\d+$/, "") !== source.version) process.exit(1);
+' "$tmp/version.json"
+cp "$tmp/version.json" .upstream/.web-version.json

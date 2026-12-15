@@ -107,7 +107,7 @@ if (process.argv[2] === "--preflight") {
   writeFileSync(path + ".new", clientEnv, { mode: 0o600 });
   renameSync(path + ".new", path);
 } else if (process.argv[2] === "--smoke") {
-  const source = JSON.parse(readFileSync(".upstream/.t3-source.json", "utf8"));
+  const source = JSON.parse(readFileSync(".upstream/.web-version.json", "utf8"));
   const get = async (url) => {
     const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
     requireSetting(response.ok, `HTTP ${response.status} at ${url}`);

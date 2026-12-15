@@ -3,14 +3,21 @@ set -euo pipefail
 export NODE_OPTIONS=--max-old-space-size=3072 ROLLDOWN_WORKER_THREADS=2
 export ROLLDOWN_MAX_BLOCKING_THREADS=2 RAYON_NUM_THREADS=2
 base=$(node -p "require('./.t3-source.json').version")
-export APP_VERSION="$base-deployment.$GITHUB_RUN_NUMBER"
+export APP_VERSION="$base"
+if [[ $RELEASE == true ]]; then
+  APP_VERSION="$base-deployment.$GITHUB_RUN_NUMBER"
+elif [[ -n $WEB_VERSION ]]; then
+  [[ $WEB_VERSION == "$base-deployment."* && ${WEB_VERSION##*.} =~ ^[0-9]+$ ]]
+  APP_VERSION=$WEB_VERSION
+fi
 : "${VITE_HOSTED_APP_URL:?Set the public web build variables in GitHub Actions}"
 npm install --global pnpm@12.26.0
 pnpm --filter '@t3tools/scripts...' --filter '@t3tools/web...' --filter 't3...' install --frozen-lockfile --ignore-scripts
-APP_VERSION="$base" VITE_HOSTED_APP_CHANNEL=latest pnpm --filter @t3tools/web build
+VITE_HOSTED_APP_CHANNEL=latest pnpm --filter @t3tools/web build
 node scripts/apply-web-brand-assets.ts --channel latest
 mv apps/web/dist ../web-dist
-cp .t3-source.json ../web-dist/version.json
+node -e 'console.log(JSON.stringify({...require("./.t3-source.json"),version:process.env.APP_VERSION}))' > ../web-dist/version.json
+if [[ $RELEASE != true ]]; then exit 0; fi
 
 # The CLI serves its own local client, without hosted-app routing.
 unset VITE_HOSTED_APP_URL

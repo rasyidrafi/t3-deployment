@@ -2,6 +2,9 @@ name: Build patched T3
 on:
   workflow_dispatch:
     inputs:
+      web_version:
+        description: Existing deployment version for a web-only rebuild
+        type: string
       release:
         description: Publish the Linux x64 CLI
         type: boolean
@@ -27,15 +30,20 @@ jobs:
           persist-credentials: false
       - name: Prepare patched sources
         run: |
-          git -C t3code fetch --depth=1 origin "refs/tags/v*:refs/tags/v*"
+          pin=$(git -C t3code rev-parse HEAD)
+          tag=$(git -C t3code ls-remote --tags origin | awk -v pin="$pin" '$1==pin && $2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+(\^\{\})?$/ {sub(/\^\{\}$/, "", $2); print $2}')
+          if [[ -n "$tag" ]]; then git -C t3code fetch --depth=1 origin "$tag:$tag"; fi
           scripts/prepare-upstream
       - name: Build web and CLI
+        env:
+          WEB_VERSION: ${{ inputs.web_version }}
+          RELEASE: ${{ inputs.release }}
         run: |
           docker run --rm --memory=8g --memory-swap=8g \
             -v "$PWD:/src" -w /src/.upstream \
             -e VITE_HOSTED_APP_URL -e VITE_T3CODE_RELAY_URL \
             -e VITE_CLERK_PUBLISHABLE_KEY -e VITE_CLERK_JWT_TEMPLATE \
-            -e VITE_CLERK_CLI_OAUTH_CLIENT_ID -e GITHUB_RUN_NUMBER \
+            -e VITE_CLERK_CLI_OAUTH_CLIENT_ID -e GITHUB_RUN_NUMBER -e WEB_VERSION -e RELEASE \
             node:26.14.0-bookworm bash ../scripts/build-release
       - name: Package web image
         run: |
