@@ -19,7 +19,7 @@ client pemilik ── audio WebRTC ───────────────
        │                                                      │
        └─ authenticated T3 RPC (SDP, lifecycle, captions)      │
                    │                                          │
-          ThreadLiveService(threadId, voiceSessionId) ── RawRoute native V3
+          ThreadLiveService(threadId, voiceSessionId) ── OpenAI Realtime
                    │             │                     HTTP + sideband WS
           ThreadLiveStore      VoiceThreadBridge
               SQLite             │
@@ -32,7 +32,7 @@ client pemilik ── audio WebRTC ───────────────
                        projected events + waitForThread → result → same call
 ```
 
-T3 server berperan sebagai client delegation bagi RawRoute. Peer WebRTC tetap di perangkat. Server memiliki credential, melakukan signaling dan menjadi satu-satunya pemegang sideband. Browser tidak dapat mengirim frame delegation buatan sendiri lewat API T3. Audio tidak masuk stream domain T3. Sideband dapat merefleksikan PCM sehingga parser tetap harus membuang frame audio sedini mungkin.
+Server T3 menangani function call dari provider Realtime. Peer WebRTC tetap di perangkat. Server memiliki credential, melakukan signaling dan menjadi satu-satunya pemegang sideband. Browser tidak dapat mengirim frame delegation buatan sendiri lewat API T3. Audio tidak masuk stream domain T3. Sideband dapat merefleksikan PCM sehingga parser tetap harus membuang frame audio sedini mungkin.
 
 Gunakan service Effect dengan `Context.Service`, `Effect.fn`, error bertipe, layer yang dimemoisasi, dan finalizer dalam scope. Ikuti [konvensi Effect](../t3code/docs/internals/02_effect-services.md). Letakkan fitur di `apps/server/src/thread-live/`. Susun layer sekali per environment di komposisi runtime server, gunakan instance ThreadManagement, ThreadLaunch, SQL dan SessionStore yang sudah tersedia. Handler `ws.ts` hanya menangani principal, decode, authorization, dan panggilan service. Scope koneksi RPC tidak memiliki umur call.
 
@@ -40,12 +40,12 @@ Gunakan service Effect dengan `Context.Service`, `Effect.fn`, error bertipe, lay
 |---|---|
 | `ThreadLiveService.ts` | Start, connected, lease, end, invalidation, pemulihan, kepemilikan scope per sesi |
 | `ThreadLiveStore.ts` | Transaksi reservasi, ledger delegation, transcript final, indeks cursor dan recovery |
-| `RawRouteLiveV3.ts` | HTTP SDP, claim WS satu kali, validasi frame, chunk, hangup, error mapping |
-| `ThreadLiveContext.ts` | Baca history yang terlihat dan relevan, batas context, anggaran byte, initial items |
+| `OpenAIRealtimeClient.ts` | HTTP SDP, claim WS satu kali, validasi frame, korelasi function call, hangup, error mapping |
+| `ThreadLiveContext.ts` | Baca history yang terlihat dan relevan, batas context, anggaran byte, history JSON |
 | `VoiceThreadBridge.ts` | Kebijakan submit, receipt, korelasi message/run, status pertanyaan, settlement |
 | `VoiceReply.ts` | Fungsi murni pemilihan final, deduplikasi, batas ucapan dan pembatalan output lama |
 
-Jangan gunakan pipeline speech dictation yang ada. [Patch OpenAI voice](../patches/openai-voice.patch) mengubah STT, bukan protokol call dua arah. Jangan membuat provider adapter coding baru. Pertahankan event log, worker dan adapter yang sama untuk semua model. Letakkan kontrak RPC di `packages/contracts` dan scope di `RPC_REQUIRED_SCOPES` serta `CLIENT_GUARDED_RPC_SCOPES`. Client yang kelak memanggil mutasi mengikuti `createEnvironmentRpcCommand`. Settings, model picker, kredensial UI, rendering dan pengaturan endpoint di luar rancangan ini.
+Jangan gunakan pipeline speech dictation yang ada. [Patch OpenAI voice](../patches/openai-voice.patch) mengubah STT, bukan protokol call dua arah. Jangan membuat provider adapter coding baru. Pertahankan event log, worker dan adapter yang sama untuk semua model. Letakkan kontrak RPC di `packages/contracts` dan scope di `RPC_REQUIRED_SCOPES` serta `CLIENT_GUARDED_RPC_SCOPES`. Client yang kelak memanggil mutasi mengikuti `createEnvironmentRpcCommand`. Pemilihan model lewat UI dan rendering belum termasuk dalam patch.
 
 ## 3. Membuka dan menutup sesi
 
@@ -120,39 +120,47 @@ Sesi menyimpan `liveModelId` aktual saat start dan label opsional. Label Live ti
 
 Riwayat kerja yang sudah dikirim ke provider mungkin ikut terbawa melalui native fork. Jangan menjanjikan penghapusan konteks yang sudah dikirim. Bila kelak ingin melanjutkan dari ucapan murni, buat tindakan eksplisit untuk mengirim kutipan sebagai pesan baru. Jangan menyebutnya fork native. [ContextHandoffService](../t3code/apps/server/src/orchestration-v2/ContextHandoffService.ts#L191) juga membedakan riwayat fork dan side chat. Pertahankan aturan itu.
 
-## 5. Signaling dan frame RawRoute
+## 5. OpenAI Realtime
 
-Rujukan [validator gateway](/mnt/projects/rawroute-deployment/rawroute/packages/gateway-ai/src/server/gateway/realtime-input.ts#L15), [claim](/mnt/projects/rawroute-deployment/rawroute/packages/gateway-ai/src/server/gateway/realtime.ts#L212), [adapter](/mnt/projects/rawroute-deployment/rawroute/packages/gateway-ai/src/server/codex/realtime.ts#L61), [Rosetta](/mnt/projects/rawroute-deployment/rawroute/vendor/rosetta-ai/src/realtime/live.ts#L31), [parser Codex](https://github.com/openai/codex/blob/f3fbc8be3a185f7264fe6c065c402125c8f0beed/codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_frameless_bidi.rs) dan [writer Codex](https://github.com/openai/codex/blob/f3fbc8be3a185f7264fe6c065c402125c8f0beed/codex-rs/codex-api/src/endpoint/realtime_websocket/methods_frameless_bidi.rs).
+Setiap environment menyimpan `liveCalls` melalui `server.updateSettings`. Nilai awal adalah `enabled: false`, `model: "gpt-realtime"`, `baseUrl: "https://api.openai.com/v1"`, dan `apiKey` kosong. Pengaturan ini terpisah dari `cloudSpeechCredentials`. Key literal disimpan di penyimpanan rahasia dan disamarkan dalam respons. Perubahan tujuan membatalkan penggunaan key lama. Referensi secret memerlukan scope pengelolaan provider.
 
-1. POST multipart `/v1/realtime/calls` dengan `sdp` dan JSON `session`. Batas gateway 256.000 byte untuk offer, 32.000 byte untuk JSON session, 300.000 byte untuk seluruh body. Hitung byte UTF-8 setelah serialization termasuk escape. Terima 201 SDP, validasi segmen ID terakhir Location dan gunakan origin gateway terkonfigurasi untuk koneksi berikutnya.
-2. Claim `/v1/realtime?call_id=…` melalui WS dengan credential yang sama, tanpa `format=openai`. Jendela claim 60 detik, sekali pakai, proses gateway yang sama harus menangani POST dan WS. Pastikan routing sticky jika gateway direplikasi. Jangan membuat socket baru pada call yang sudah diklaim. 409 dari provider berbeda dari busy lokal. Hangup melalui `POST /v1/realtime/calls/{id}/hangup` dan penutupan socket/peer. Provider credential tidak diberikan ke browser.
-3. Contoh session minimal yang sesuai validator.
+1. Browser mengirim offer WebRTC audio tanpa data channel melalui RPC T3. Server mengirim multipart `sdp` dan `session` ke `POST /v1/realtime/calls` dengan Bearer key. Batas offer 256.000 byte, session 32.000 byte.
+2. Server membaca SDP answer dan call ID dari header `Location` respons 201. Buka WebSocket `/v1/realtime?call_id=…` sekali pada origin yang dikonfigurasi dengan key yang sama. RawRoute memerlukan replica yang sama untuk create, claim dan hangup.
+3. T3 mengirim riwayat terbatas sebagai data JSON dalam pesan user `conversation.item.create`, tanpa meminta respons. Setelah peer siap dan RPC connected diterima, proses event yang sudah masuk.
+4. Tutup sideband dan gunakan `POST /v1/realtime/calls/{id}/hangup` untuk menghentikan panggilan provider.
+
+Contoh sesi RawRoute untuk Codex Live menggunakan kontrak yang sama dengan Realtime.
 
 ```json
 {
   "type": "realtime",
   "model": "gpt-live-1.1-codex",
-  "instructions": "Use the current conversation. Delegate work. Speak briefly.",
-  "delegation": { "type": "client" },
-  "initial_items": [
-    { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Cek login." }] },
-    { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Masalah ada di refresh token." }] }
-  ]
+  "instructions": "Delegate coding tasks to the current conversation. Speak briefly.",
+  "audio": { "input": { "transcription": { "model": "gpt-4o-mini-transcribe" } } },
+  "tool_choice": "auto",
+  "tools": [{
+    "type": "function",
+    "name": "delegate_task",
+    "parameters": {
+      "type": "object",
+      "properties": { "task": { "type": "string" } },
+      "required": ["task"],
+      "additionalProperties": false
+    }
+  }]
 }
 ```
 
-| Frame native | Tindakan |
+RawRoute memvalidasi satu tool untuk Codex Live, menghapus definisinya sebelum memanggil upstream dan menerjemahkan delegasi native menjadi function call. Realtime biasa tetap mendukung tool umum. T3 selalu menawarkan satu tool. Setiap pemanggilan memperoleh `call_id` sendiri, terpisah dari ID sesi media dan thread.
+
+| Event | Perilaku T3 |
 |---|---|
-| `input_transcript.added`, `output_transcript.added` | Buffer delta sementara per role dan ID jika ada, batch caption ke subscriber, tanpa mutasi chat |
-| `turn.done` | Gunakan `turn.role` dan `turn.transcript` sebagai teks final pengganti delta. Upsert bila ID turn stabil ada. Tanpa ID gunakan urutan lokal dan jangan deduplikasi dua ucapan identik berdasarkan teks |
-| `delegation.created` | Hanya `item.type=delegation`, `target=client`, ID valid dan input_text tidak kosong. Gabungkan bagian teks dalam urutan asli. Proses walau turn.done belum tiba. Jangan mengirim transcript lagi saat final datang |
-| `delegation.context.append` | Outbound berisi `delegation_item_id` dan `content:[{type:"input_text",text}]`. Pakai channel `speakable` untuk jawaban, `commentary` hanya untuk status aman yang berguna |
-| `session.context.append` | Beri konteks percakapan yang berasal dari ketikan user dan status di thread yang sama. Uji semantik provider sebelum mengandalkan silent updates |
-| `*.context.appended`, audio, echo | Tidak memicu dispatch, transcript atau ack pekerjaan |
-| `error`, `session.closed`, WS close | Klasifikasi error, tutup gate, finalisasi sesi sekali. Frame asing tidak boleh memicu aksi |
-
-Writer tunggal membagi isi per maksimum 500 byte UTF-8 tanpa memotong code point, mengikuti Codex. Batasi antrean, prioritaskan end dan hasil, gabungkan status, buang audio refleksi. Overflow input penting harus menghasilkan kegagalan yang terlihat, jangan membuang tugas diam-diam. `delegation.complete` dan `delegation.progress` merupakan bentuk translasi Rosetta. Jangan mengirimkannya sebagai native V3. Tidak ada bukti receipt tepat sekali untuk audio.
-
+| `conversation.item.input_audio_transcription.delta` dan `response.output_audio_transcript.delta` | Caption sementara |
+| `conversation.item.input_audio_transcription.completed` dan `response.output_audio_transcript.done` | Simpan transcript final |
+| `response.done` | Proses hanya respons dan item function call berstatus `completed`. Periksa nama tool, ID, serta satu argumen string `task` yang berisi teks. Abaikan argumen parsial dan respons yang dibatalkan. |
+| `conversation.item.create` | Kirim satu `function_call_output` per `call_id`. Gunakan output `{"status":"superseded"}` untuk menutup tugas yang tergantikan tanpa membacakan hasil lama. |
+| `response.create` | Minta kelanjutan setelah output. Untuk pemberitahuan approval, kirim instruksi singkat dengan `tool_choice: "none"` tanpa menutup function call. |
+| `response.created` dan `response.done` | Tunda ucapan selama respons lain aktif. Jika provider menolak kelanjutan yang berkorelasi karena respons aktif, ulangi hanya permintaan bicara sekali. |
 
 ## 6. Jalur delegation sampai jawaban
 
@@ -179,7 +187,7 @@ const command = {
 - Untuk setiap run yang masih terkait, satu waiter [waitForThread](../t3code/apps/server/src/orchestration-v2/ThreadManagementService.ts#L1138) dengan `projectId, threadId, runId, untilDelegatedWorkSettled:true, timeoutMs:30000`. Timeout berarti masih menunggu. Ulangi hanya saat call aktif. Helper mengikuti restart, promosi queue menjadi steer, pekerjaan turunan dan wake parent. Bila `message.runId` berpindah setelah steer tidak terbaca, pindahkan waiter dan cek ulang binding sebelum speak. `resultRun ?? run` menentukan sumber akhir di A. Jangan memakai latest run thread atau hasil langsung dari child.
 - Request pending diberitahukan sekali per request melalui status singkat, tanpa secret, pilihan sensitif atau log. Jawaban tetap melalui jalur T3 resmi. Waiting bukan terminal. Pada interrupted, failed, cancelled atau rolled_back berikan status yang sesuai, jangan mengambil jawaban run lain. Tidak ada jawaban aman berarti arahkan ke chat.
 - Pada completed baca `turnItemRunIds:[resultRun.id], turnItemTypes:["assistant_message"]`. Pilih item root yang relevan dari attempt terakhir, `status=completed`, `streaming=false`, `delivery!==async`. Prioritaskan `phase=final_answer` terakhir menurut ordinal. Provider tanpa phase boleh memakai item terakhir tanpa phase yang memenuhi syarat. Lewati commentary, partial_answer, reasoning, tool, error mentah dan output node anak. Gunakan body projection lengkap atau `getMessagesById` jika terpotong. Lihat [schema turn item](../t3code/packages/contracts/src/orchestrationV2.ts#L2146).
-- Dedup output dengan unique key `(voiceSessionId,resultRunId,assistantItemId)`. Contoh D1 membuat R1, D2 steer R1, R1 membangunkan R3. Kedua delegation tersimpan, hanya D2 yang menerima satu hasil R3 speakable. D1 ditandai superseded lokal. Jika D2 ternyata queued ke R2, jangan mengirim hasil R1 melalui D2. Simpan hasil lama di chat. Batasi ucapan spontan pada maksud terbaru yang belum digantikan. Ketikan baru dapat menggantikan hak bicara, sedangkan delta caption, filler atau echo tidak boleh membatalkan hasil sendiri. Validasi kembali sesi, kepemilikan, binding dan nomor generasi sebelum setiap write. Setelah klaim output, kegagalan WS ambigu tidak di-retry otomatis. Chat adalah sumber hasil yang dapat dibaca ulang.
+- Dedup output dengan unique key `(voiceSessionId,resultRunId,assistantItemId)`. Contoh D1 membuat R1, D2 steer R1, R1 membangunkan R3. Kedua delegation tersimpan, hanya D2 yang menerima satu hasil R3 speakable. D1 ditutup dengan output superseded. Jika D2 ternyata queued ke R2, jangan mengirim hasil R1 melalui D2. Simpan hasil lama di chat. Batasi ucapan spontan pada maksud terbaru yang belum digantikan. Ketikan baru dapat menggantikan hak bicara, sedangkan delta caption, filler atau echo tidak boleh membatalkan hasil sendiri. Validasi kembali sesi, kepemilikan, binding dan nomor generasi sebelum setiap write. Setelah klaim output, kegagalan WS ambigu tidak di-retry otomatis. Chat adalah sumber hasil yang dapat dibaca ulang.
 
 ## 7. Dua arah context
 
@@ -212,8 +220,8 @@ Deployment memakai [submodule bersih dan patch berurutan](../README.md#L51). Bua
 
 1. **Storage dan lifecycle**. Effect layer, migration, fake clock dan gateway palsu. Balapkan dua start di A/B dan A/A, retry request, close saat signaling, lease expiry, auth revoke, replay end lama saat B aktif, restart dan delete. Verifikasi submit tak bisa lolos setelah close.
 2. **Bridge dengan stub adapter T3**. Gunakan [story steering](../t3code/apps/server/src/orchestration-v2/story/specs/steering-completion.story.ts) dan [receipt race](../t3code/apps/server/src/orchestration-v2/Orchestrator.receipt-race.test.ts) sebagai pola. Uji idle, queue, steer native, restart, provider tanpa steer, completion mendahului binding, edit/drop queued, receipt accepted dengan ledger belum diperbarui, dan dua delegation satu hasil. Simulasikan child di B yang membangunkan A, typed follow-up bersamaan dan pending approval. Pastikan hanya A menerima input Live dan hanya jawaban yang tepat dikirim.
-3. **Read model dan context**. Call hanya percakapan menghasilkan satu header, nol run, transcript dapat dibuka setelah reload. Call dengan tugas menghasilkan satu pesan user per delegation unik. Test repeated utterance, delta sebelum/sesudah turn.done, late final, context reset, fork saat call, history setelah rollback, No Project, thread kosong, transcript owner-only dan tidak bocor ke prompt otomatis lain.
-4. **Adapter native**. Replay fixture dari gateway dan Codex. Periksa UTF-8 multibyte, batas multipart, claim kedua, 409, frame invalid, refleksi PCM, echo, duplikat, backpressure, hangup gagal. Pastikan subscription T3 putus tidak membuat sideband kedua.
-5. **Uji integrasi sungguhan sebelum rilis**. Konfirmasi WebRTC, instruksi dan initial_items dipatuhi, urutan nyata delegation vs transcript, apakah commentary benar-benar tidak dibacakan, apakah input ketikan memicu delegation ulang, cara menutup delegation yang sudah digantikan, dan perilaku speakable panjang. Gunakan flag untuk mematikan sinkronisasi ketikan jika terjadi echo. Sampai terbukti, jangan mengandalkan silent context untuk aksi dan jangan mengirim ulang hasil ambigu. Evaluasi ulang setelah upgrade RawRoute/Codex.
+3. **Read model dan context**. Call hanya percakapan menghasilkan satu header, nol run, transcript dapat dibuka setelah reload. Call dengan tugas menghasilkan satu pesan user per delegation unik. Test repeated utterance, delta sebelum/sesudah transcript final, late final, context reset, fork saat call, history setelah rollback, No Project, thread kosong, transcript owner-only dan tidak bocor ke prompt otomatis lain.
+4. **Klien Realtime**. Replay fixture dari gateway dan Codex. Periksa UTF-8 multibyte, batas multipart, claim kedua, 409, frame invalid, refleksi PCM, echo, duplikat, backpressure, hangup gagal. Pastikan subscription T3 putus tidak membuat sideband kedua.
+5. **Uji integrasi sungguhan sebelum rilis**. Konfirmasi WebRTC, instruksi dan history dipatuhi, urutan nyata delegation vs transcript, apakah status approval dibacakan sekali, apakah input ketikan memicu delegation ulang, cara menutup delegation yang sudah digantikan, dan perilaku hasil yang panjang. Gunakan flag untuk mematikan sinkronisasi ketikan jika terjadi echo. Sampai terbukti, jangan mengandalkan silent context untuk aksi dan jangan mengirim ulang hasil ambigu. Evaluasi ulang setelah upgrade RawRoute/Codex.
 
 **Bukti saat riset**. Skema fixture dijalankan di database SQLite sementara memakai dua koneksi paralel. Hanya satu start berhasil, reservasi bertahan sampai closing, satu jawaban ganda ditolak, sesi berikutnya dapat dimulai setelah terminal, update sesi lama tidak mengenai sesi baru, dan cascade menghapus mapping terkait. Ini belum menguji orchestrator, RPC atau media nyata.

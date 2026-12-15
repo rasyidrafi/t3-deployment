@@ -56,7 +56,9 @@ Voice live transcription uses the patched web app and, for OpenAI, a server buil
 
 The [Thread Live patch](patches/thread-live.patch) adds six authenticated WebSocket RPCs under `thread.live.*` and SQLite migration 136. It includes no call UI. A client starts a call on an existing writable thread, supplies a WebRTC offer, confirms the peer connection and renews the lease with heartbeats. Each environment admits one open call. Live transcripts are stored separately from chat. Delegated prompts enter the same thread through normal message intake and use its agent settings.
 
-Signaling uses the existing custom OpenAI speech base URL and its bound custom key. The endpoint must support RawRoute Live V3 with `gpt-live-1.1-codex`. Use HTTPS outside loopback and keep create, sideband and hangup on the same gateway replica. Cleanup retries require the original endpoint and key. Ending the local session stops dispatch immediately. A gateway hangup acknowledgement does not confirm physical media shutdown.
+Each environment stores its own `liveCalls` settings via `server.updateSettings`. Calls default to disabled. Set `enabled`, `baseUrl`, `model` and `apiKey` independently of Transcription. No dictation key is copied or used as a fallback. The defaults are `https://api.openai.com/v1` and `gpt-realtime`. For RawRoute, use the gateway's API base URL, workspace key and `gpt-live-1.1-codex` or a supported Realtime model.
+
+The client supplies an audio-only WebRTC offer without a data channel. The server uses OpenAI Realtime multipart signaling and a server-side WebSocket. The only function is `delegate_task` with one required string argument, `task`. The [backend design](docs/thread-live-backend.md#5-openai-realtime) describes the contract. Use HTTPS outside loopback and keep create, sideband and hangup on the same gateway replica. Cleanup retries require the original endpoint and key. Ending the local session stops dispatch immediately. A gateway hangup acknowledgement does not confirm physical media shutdown.
 
 ### Relay CPU and request isolation
 
