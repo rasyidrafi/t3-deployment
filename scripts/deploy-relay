@@ -24,4 +24,5 @@ fi
 export ALCHEMY_TELEMETRY_DISABLED=1
 cd .upstream
 pnpm --filter 't3code-relay...' --filter '@t3tools/monorepo' install --frozen-lockfile --ignore-scripts
+../scripts/build-relay-docs
 pnpm --filter t3code-relay run deploy --stage prod --env-file "$environment_file" "$@"

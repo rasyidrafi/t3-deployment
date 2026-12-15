@@ -8,6 +8,7 @@ scripts/prepare-upstream
 (
   cd .upstream
   pnpm --filter 't3code-relay...' --filter '@t3tools/monorepo' install --frozen-lockfile --ignore-scripts
+  ../scripts/build-relay-docs
   pnpm exec effect-tsgo tsc -p infra/relay --noEmit
   pnpm --filter t3code-relay test --maxWorkers=2
 )

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.upstream/infra/relay"
+# Render with the pinned Effect and contract versions, without starting the Worker.
+node --input-type=module <<'JS'
+import { lstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { RelayApi } from "@t3tools/contracts/relay";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpApiScalar from "effect/http-api/HttpApiScalar";
+import * as OpenApi from "effect/http-api/OpenApi";
+
+const docs = HttpRouter.toWebHandler(HttpApiScalar.layer(RelayApi, { path: "/docs" }), {
+  disableLogger: true,
+});
+try {
+  const result = await docs.handler(new Request("https://relay.invalid/docs"));
+  const html = await result.text();
+  const spec = OpenApi.fromApi(RelayApi);
+  if (!result.ok || !html.includes("Scalar.createApiReference") || !spec.paths["/health"]) {
+    throw new Error("Unexpected relay documentation output");
+  }
+  // Only these files may be exposed by the public asset binding.
+  const dir = "relay-public";
+  const files = new Map([
+    ["docs.html", html],
+    ["openapi.json", JSON.stringify(spec)],
+    ["_headers", "/*\n  Access-Control-Allow-Origin: *\n  Access-Control-Expose-Headers: traceparent,www-authenticate\n"],
+  ]);
+  mkdirSync(dir, { recursive: true });
+  if (!lstatSync(dir).isDirectory()) throw new Error("Expected a real relay asset directory");
+  for (const file of readdirSync(dir, { withFileTypes: true })) {
+    if (!file.isFile() || !files.has(file.name)) throw new Error("Unexpected file in relay-public");
+  }
+  for (const [name, content] of files) writeFileSync(dir + "/" + name, content);
+} finally {
+  await docs.dispose();
+}
+JS
