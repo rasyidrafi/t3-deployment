@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+sha=$(git rev-parse HEAD)
+run=$(gh run list --workflow build.yml --commit "$sha" --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+if [[ -z "$run" ]]; then
+  echo "No successful build for $sha. Run gh workflow run build.yml on main first." >&2
+  exit 1
+fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+gh run download "$run" --name "web-$sha" --dir "$tmp"
+docker load -i "$tmp/web.tar.gz"

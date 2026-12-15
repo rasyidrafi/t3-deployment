@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export NODE_OPTIONS=--max-old-space-size=3072 ROLLDOWN_WORKER_THREADS=2
+export ROLLDOWN_MAX_BLOCKING_THREADS=2 RAYON_NUM_THREADS=2
+base=$(node -p "require('./.t3-source.json').version")
+export APP_VERSION="$base-deployment.$GITHUB_RUN_NUMBER"
+: "${VITE_HOSTED_APP_URL:?Set the public web build variables in GitHub Actions}"
+npm install --global pnpm@12.26.0
+pnpm --filter '@t3tools/scripts...' --filter '@t3tools/web...' --filter 't3...' install --frozen-lockfile --ignore-scripts
+APP_VERSION="$base" VITE_HOSTED_APP_CHANNEL=latest pnpm --filter @t3tools/web build
+node scripts/apply-web-brand-assets.ts --channel latest
+mv apps/web/dist ../web-dist
+cp .t3-source.json ../web-dist/version.json
+
+# The CLI serves its own local client, without hosted-app routing.
+unset VITE_HOSTED_APP_URL
+pnpm --filter @t3tools/web build
+node scripts/apply-web-brand-assets.ts production
+pnpm --filter t3 run build:exe --verbose
+
+# Reuse the exact upstream dependencies and resource monitor.
+stem="t3-$APP_VERSION-linux-x64"
+mkdir "$stem" ../release
+url="https://github.com/pingdotgg/t3code/releases/download/v$base"
+archive="t3-$base-linux-x64.tar.gz"
+curl -fsSL "$url/$archive" -o "$archive"
+curl -fsSL "$url/SHA256SUMS" | grep -F " $archive" | sha256sum -c -
+tar -xzf "$archive" --strip-components=1 -C "$stem" --exclude='*/client' --exclude='*/t3'
+mv apps/web/dist "$stem/client"
+install -m755 apps/server/dist-exe/t3 "$stem/t3"
+test -s "$stem/client/index.html"
+test -x "$stem/resource-monitor/linux-x64/t3-resource-monitor"
+"$stem/t3" --version | grep -F "$APP_VERSION"
+tar -czf "../release/$stem.tar.gz" "$stem"
+cd ../release
+sha256sum "$stem.tar.gz" > SHA256SUMS
+echo "$APP_VERSION" > version

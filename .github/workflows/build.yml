@@ -1,0 +1,72 @@
+name: Build patched T3
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Publish the Linux x64 CLI
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VITE_HOSTED_APP_URL: ${{ vars.VITE_HOSTED_APP_URL }}
+      VITE_T3CODE_RELAY_URL: ${{ vars.VITE_T3CODE_RELAY_URL }}
+      VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY }}
+      VITE_CLERK_JWT_TEMPLATE: ${{ vars.VITE_CLERK_JWT_TEMPLATE }}
+      VITE_CLERK_CLI_OAUTH_CLIENT_ID: ${{ vars.VITE_CLERK_CLI_OAUTH_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Prepare patched sources
+        run: |
+          git -C t3code fetch --depth=1 origin "refs/tags/v*:refs/tags/v*"
+          scripts/prepare-upstream
+      - name: Build web and CLI
+        run: |
+          docker run --rm --memory=8g --memory-swap=8g \
+            -v "$PWD:/src" -w /src/.upstream \
+            -e VITE_HOSTED_APP_URL -e VITE_T3CODE_RELAY_URL \
+            -e VITE_CLERK_PUBLISHABLE_KEY -e VITE_CLERK_JWT_TEMPLATE \
+            -e VITE_CLERK_CLI_OAUTH_CLIENT_ID -e GITHUB_RUN_NUMBER \
+            node:26.14.0-bookworm bash ../scripts/build-release
+      - name: Package web image
+        run: |
+          docker build --file Dockerfile --tag t3-deployment-web:candidate .
+          docker run --rm --entrypoint caddy t3-deployment-web:candidate validate --config /etc/caddy/Caddyfile
+          docker save t3-deployment-web:candidate | gzip -1 > web.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-${{ github.sha }}
+          path: web.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: inputs.release
+        with:
+          name: cli
+          path: release/*
+  publish:
+    needs: build
+    if: inputs.release && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli
+      - name: Publish Linux x64 CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          version=$(cat version)
+          gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "T3 Code $version" --notes "Patched web and server with live transcription. Linux x64, glibc with libatomic.so.1. Uses the upstream native runtime dependencies." \
+            SHA256SUMS "t3-$version-linux-x64.tar.gz"

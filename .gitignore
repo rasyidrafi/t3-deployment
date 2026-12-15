@@ -7,3 +7,6 @@ tunnel.env
 .relay-db-password
 .relay-hyperdrive-access.json
 .relay-deploy.log
+web-dist/
+release/
+web.tar.gz

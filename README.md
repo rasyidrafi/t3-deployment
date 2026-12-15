@@ -9,7 +9,11 @@ Self-hosted [T3 Code](https://github.com/pingdotgg/t3code) with public Google si
 Run from the repository root on the deployment host. The default selects the highest stable `vX.Y.Z` tag, excluding prereleases.
 
 ```sh
-scripts/sync-upstream && scripts/deploy
+scripts/sync-upstream
+# Commit and push the updated pin to main before building.
+gh workflow run build.yml -f release=true
+# After GitHub Actions succeeds
+scripts/deploy
 ```
 
 Check the public version and sign in to T3 Connect. Once the release is healthy, record the new pin.
@@ -26,7 +30,7 @@ git push
 | `scripts/sync-upstream main` | Switch to upstream main after the patches apply. |
 | `scripts/sync-upstream v0.1.16` | Select an exact release. |
 | `scripts/prepare-upstream` | Rebuild the ignored `.upstream/` tree from the current submodule HEAD. |
-| `scripts/verify` | Run deployment checks, typecheck and test the relay, migrate a disposable database twice, build the candidate web image and validate Caddy. No live credentials required. |
+| `scripts/verify` | Run deployment checks, typecheck and test the relay, migrate a disposable database twice, download the matching GitHub Actions web image and validate Caddy. No live credentials required. |
 | `scripts/deploy` | Verify the production Clerk instance and CLI settings, run `scripts/verify`, back up state, migrate PostgreSQL, deploy the Worker, switch the web image and check public endpoints. |
 | `node scripts/production-config.mjs --smoke` | Compare the live version and commit with the generated tree, then check Connect and relay database health. |
 
@@ -83,7 +87,7 @@ ALTER ROLE relay_runtime LOGIN;
 
 1. Put the Cloudflare Tunnel connector token in `tunnel.env` as `TUNNEL_TOKEN`. Run `docker compose --profile tunnel up -d tunnel`. Route the public app hostname to `http://web:8080` and the private database hostname to `postgres:5432`.
 2. Set up [Hyperdrive over Cloudflare Access](https://developers.cloudflare.com/hyperdrive/configuration/connect-to-private-database/) with a service-auth policy, database `relay`, user `relay_runtime` and query caching off. Set the Hyperdrive ID, zones and Cloudflare credentials in `relay.env`. Alchemy needs token creation permission for the scoped runtime token.
-3. Configure a **production** Clerk instance with verified DNS and certificates. Enable public sign-ups and Google sign-in with your published Google OAuth app. Review [the public pages](site) for your deployment and use `/about`, `/privacy` and `/terms` for branding. You can serve them before enabling login with `docker compose up -d --build web`.
+3. Configure a **production** Clerk instance with verified DNS and certificates. Enable public sign-ups and Google sign-in with your published Google OAuth app. Review [the public pages](site) for your deployment and use `/about`, `/privacy` and `/terms` for branding. Use the web image produced by GitHub Actions.
 4. Follow [upstream Connect setup](t3code/docs/operations/02_connect-setup.md). Use the `t3-relay` JWT template with audience `t3-code-relay`. Create a public CLI OAuth client with PKCE, device grant, callback `http://127.0.0.1:34338/callback` and scopes `openid profile email offline_access`.
 5. Set the same live publishable key in `.env` and `relay.env`. Put the CLI client ID in `.env` and the Clerk secret **only** in `relay.env`. APNs and FCM are optional. Run `scripts/deploy`.
 
