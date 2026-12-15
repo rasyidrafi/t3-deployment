@@ -1,0 +1,1227 @@
+diff --git a/apps/server/src/auth/RpcAuthorization.ts b/apps/server/src/auth/RpcAuthorization.ts
+index 12f44c0740..280acd8ce7 100644
+--- a/apps/server/src/auth/RpcAuthorization.ts
++++ b/apps/server/src/auth/RpcAuthorization.ts
+@@ -68,6 +68,9 @@ export const RPC_REQUIRED_SCOPES = {
+   [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: AuthOrchestrationReadScope,
+   [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: AuthOrchestrationReadScope,
+   [WS_METHODS.projectsMutate]: AuthOrchestrationOperateScope,
++  [WS_METHODS.liveStart]: AuthOrchestrationOperateScope,
++  [WS_METHODS.liveStop]: AuthOrchestrationOperateScope,
++  [WS_METHODS.liveStatus]: AuthOrchestrationOperateScope,
+   [WS_METHODS.serverProbe]: AuthOrchestrationReadScope,
+   [WS_METHODS.serverGetConfig]: AuthOrchestrationReadScope,
+   [WS_METHODS.serverGetNpmRelease]: AuthOrchestrationReadScope,
+diff --git a/apps/server/src/live/LiveBroker.test.ts b/apps/server/src/live/LiveBroker.test.ts
+new file mode 100644
+index 0000000000..61fd1fec6f
+--- /dev/null
++++ b/apps/server/src/live/LiveBroker.test.ts
+@@ -0,0 +1,214 @@
++import { describe, expect, it } from "@effect/vitest";
++import { contextChunks, delegation, makeWithTransport } from "./LiveBroker.ts";
++import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
++import * as Deferred from "effect/Deferred";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import type { WebSocket } from "undici";
++import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
++
++class TestSocket extends EventTarget {
++  readyState = 1;
++  close() {
++    this.readyState = 3;
++    this.dispatchEvent(new Event("close"));
++  }
++  onSend?: (data: string) => void;
++  send(data: string) {
++    this.onSend?.(data);
++  }
++}
++
++describe("live delegation events", () => {
++  it("splits context by UTF-8 bytes without splitting characters", () => {
++    const text = "a".repeat(498) + "😀".repeat(260);
++    const chunks = contextChunks(text);
++    expect(chunks.join("")).toBe(text);
++    expect(chunks.every((chunk) => Buffer.byteLength(chunk, "utf8") <= 500)).toBe(true);
++    expect(chunks.length).toBeGreaterThan(1);
++  });
++  it("accepts only client delegations and combines input text in order", () => {
++    const item = {
++      type: "delegation",
++      target: "client",
++      id: "d1",
++      content: [
++        { type: "input_text", text: "fix " },
++        { type: "output_text", text: "ignored" },
++        { type: "input_text", text: "the bug" },
++      ],
++    };
++    expect(delegation({ type: "delegation.created", item })).toEqual({
++      id: "d1",
++      text: "fix the bug",
++    });
++    expect(
++      delegation({ type: "delegation.created", item: { ...item, target: "server" } }),
++    ).toBeUndefined();
++    expect(delegation({ type: "other", item })).toBeUndefined();
++    expect(
++      delegation({
++        type: "delegation.created",
++        item: { ...item, content: [{ type: "input_text", text: " " }] },
++      }),
++    ).toBeUndefined();
++  });
++});
++
++it.effect("queues each client delegation once and makes close visible only to its owner", () =>
++  Effect.gen(function* () {
++    const submitted = yield* Deferred.make<void>();
++    const requests: Array<{ text: string; mode: string }> = [];
++    const socket = new TestSocket();
++    // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- isolate the broker from the orchestration runtime
++    const layer = Layer.mock(ThreadManagement.ThreadManagementService)({
++      getThreadRecords: () =>
++        Effect.succeed({ thread: { projectId: ProjectId.make("project-1") } } as never),
++      sendToThread: (input) =>
++        Effect.gen(function* () {
++          requests.push({ text: input.text, mode: input.mode });
++          yield* Deferred.succeed(submitted, undefined);
++          return { delivery: "queued", run: { id: RunId.make("run-1") } } as never;
++        }),
++      waitForThread: () => Effect.never,
++    });
++    const broker = yield* makeWithTransport(
++      () => ({ base: "https://example.test/v1", key: "test" }),
++      async () => ({ answer: "answer", socket: socket as unknown as WebSocket }),
++    ).pipe(Effect.provide(layer));
++    const other = yield* makeWithTransport(
++      () => ({ base: "https://example.test/v1", key: "test" }),
++      async () => ({ answer: "answer", socket: new TestSocket() as unknown as WebSocket }),
++    ).pipe(Effect.provide(layer));
++    const session = yield* broker.start({
++      threadId: ThreadId.make("thread-1"),
++      offer: "offer",
++      managesProviders: false,
++    });
++    expect(broker.status(session)).toEqual({ active: true });
++    socket.dispatchEvent(
++      new MessageEvent("message", {
++        data: JSON.stringify({ type: "output_transcript.added", item: { text: "hello " } }),
++      }),
++    );
++    socket.dispatchEvent(
++      new MessageEvent("message", {
++        data: JSON.stringify({ type: "output_transcript.added", item: { text: "there" } }),
++      }),
++    );
++    expect(broker.status(session)).toEqual({ active: true, transcript: "hello there" });
++    expect(other.status(session)).toEqual({ active: false });
++    const event = {
++      type: "delegation.created",
++      item: {
++        type: "delegation",
++        target: "client",
++        id: "one",
++        content: [{ type: "input_text", text: "fix it" }],
++      },
++    };
++    socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
++    socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
++    yield* Deferred.await(submitted);
++    expect(requests).toEqual([{ text: "fix it", mode: "queue" }]);
++    socket.close();
++    expect(broker.status(session)).toEqual({ active: false });
++  }).pipe(Effect.scoped),
++);
++
++it.effect.each([true, false])(
++  "sends final answers without commentary (hasAnswer=%s)",
++  (hasAnswer) =>
++    Effect.gen(function* () {
++      const socket = new TestSocket();
++      let finish!: (value: unknown) => void;
++      const result = new Promise<unknown>((resolve) => {
++        finish = resolve;
++      });
++      socket.onSend = (data) => {
++        const frame = JSON.parse(data);
++        if (frame.channel === "speakable") finish(frame);
++      };
++      // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- isolate sideband feedback from the orchestration runtime
++      const layer = Layer.mock(ThreadManagement.ThreadManagementService)({
++        getThreadRecords: (_thread, fields) =>
++          Effect.succeed(
++            (fields.some((field) => field === "messages")
++              ? {
++                  thread: { projectId: ProjectId.make("project-1") },
++                  turnItems: [
++                    {
++                      type: "assistant_message",
++                      phase: "commentary",
++                      messageId: "comment",
++                      streaming: false,
++                    },
++                    {
++                      type: "assistant_message",
++                      phase: "final_answer",
++                      messageId: "final",
++                      streaming: false,
++                    },
++                  ].slice(0, hasAnswer ? 2 : 1),
++                  messages: [
++                    {
++                      id: "comment",
++                      runId: RunId.make("run-1"),
++                      role: "assistant",
++                      text: "thinking",
++                      streaming: false,
++                    },
++                    {
++                      id: "final",
++                      runId: RunId.make("run-1"),
++                      role: "assistant",
++                      text: "done",
++                      streaming: false,
++                    },
++                  ].slice(0, hasAnswer ? 2 : 1),
++                }
++              : { thread: { projectId: ProjectId.make("project-1") } }) as never,
++          ),
++        sendToThread: () =>
++          Effect.succeed({ delivery: "queued", run: { id: RunId.make("run-1") } } as never),
++        waitForThread: () =>
++          Effect.succeed({
++            timedOut: false,
++            run: { id: RunId.make("run-1"), status: hasAnswer ? "completed" : "failed" },
++          } as never),
++      });
++      const broker = yield* makeWithTransport(
++        () => ({ base: "https://example.test/v1", key: "test" }),
++        async () => ({ answer: "answer", socket: socket as unknown as WebSocket }),
++      ).pipe(Effect.provide(layer));
++      yield* broker.start({
++        threadId: ThreadId.make("thread-1"),
++        offer: "offer",
++        managesProviders: false,
++      });
++      socket.dispatchEvent(
++        new MessageEvent("message", {
++          data: JSON.stringify({
++            type: "delegation.created",
++            item: {
++              type: "delegation",
++              target: "client",
++              id: "one",
++              content: [{ type: "input_text", text: "fix it" }],
++            },
++          }),
++        }),
++      );
++      expect(yield* Effect.promise(() => result)).toEqual({
++        type: "delegation.context.append",
++        delegation_item_id: "one",
++        channel: "speakable",
++        content: [
++          {
++            type: "input_text",
++            text: hasAnswer ? "done" : "The thread run ended with status failed.",
++          },
++        ],
++      });
++    }).pipe(Effect.scoped),
++);
+diff --git a/apps/server/src/live/LiveBroker.ts b/apps/server/src/live/LiveBroker.ts
+new file mode 100644
+index 0000000000..319fa5cbb9
+--- /dev/null
++++ b/apps/server/src/live/LiveBroker.ts
+@@ -0,0 +1,360 @@
++import { CommandId, LiveError, MessageId, type ThreadId } from "@t3tools/contracts";
++import * as Effect from "effect/Effect";
++import * as Schema from "effect/Schema";
++import * as FiberSet from "effect/FiberSet";
++import * as SecureRandom from "effect/crypto/SecureRandom";
++import { fetch, FormData, WebSocket } from "undici";
++import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
++import { isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
++
++const isLiveError = Schema.is(LiveError);
++const failure = () => new LiveError({ message: "Unable to start or use the live session." });
++
++export function delegation(value: unknown): { id: string; text: string } | undefined {
++  if (
++    typeof value !== "object" ||
++    value === null ||
++    !("type" in value) ||
++    value.type !== "delegation.created" ||
++    !("item" in value)
++  )
++    return;
++  const item = value.item;
++  if (
++    typeof item !== "object" ||
++    item === null ||
++    !("type" in item) ||
++    item.type !== "delegation" ||
++    !("target" in item) ||
++    item.target !== "client" ||
++    !("id" in item) ||
++    typeof item.id !== "string" ||
++    !item.id ||
++    !("content" in item) ||
++    !Array.isArray(item.content)
++  )
++    return;
++  const text = item.content
++    .flatMap((part: unknown) =>
++      typeof part === "object" &&
++      part !== null &&
++      "type" in part &&
++      part.type === "input_text" &&
++      "text" in part &&
++      typeof part.text === "string"
++        ? [part.text]
++        : [],
++    )
++    .join("");
++  if (!text.trim() || text.length > 100_000) return;
++  return { id: item.id, text };
++}
++
++export function contextChunks(text: string): string[] {
++  const chunks: string[] = [];
++  let chunk = "";
++  for (const character of text) {
++    if (Buffer.byteLength(chunk + character) > 500) {
++      chunks.push(chunk);
++      chunk = "";
++    }
++    chunk += character;
++  }
++  if (chunk) chunks.push(chunk);
++  return chunks;
++}
++
++function rawRouteConfig() {
++  return { key: process.env.RAWROUTE_API_KEY, base: process.env.RAWROUTE_BASE_URL };
++}
++
++async function connectRawRoute(base: string, key: string, offer: string, signal: AbortSignal) {
++  const baseUrl = new URL(base.endsWith("/") ? base : `${base}/`);
++  if (
++    (baseUrl.protocol !== "https:" && baseUrl.protocol !== "http:") ||
++    baseUrl.username ||
++    baseUrl.password ||
++    baseUrl.search ||
++    baseUrl.hash
++  )
++    throw new Error("Invalid endpoint");
++  const form = new FormData();
++  form.set("sdp", offer);
++  form.set(
++    "session",
++    JSON.stringify({
++      type: "realtime",
++      model: "gpt-live-1.1-codex",
++      output_modalities: ["audio"],
++    }),
++  );
++  const response = await fetch(new URL("realtime/calls", baseUrl), {
++    method: "POST",
++    headers: { Authorization: `Bearer ${key}` },
++    body: form,
++    redirect: "error",
++    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
++  });
++  if (response.status === 409)
++    throw new LiveError({
++      message: "RawRoute is busy. End the existing live session and try again.",
++    });
++  if (response.status !== 201) throw new Error("Call failed");
++  const location = response.headers.get("location");
++  if (!location) throw new Error("Missing call location");
++  const callUrl = new URL(location, baseUrl);
++  if (
++    callUrl.origin !== baseUrl.origin ||
++    !callUrl.pathname.startsWith(`${baseUrl.pathname.replace(/\/$/, "")}/realtime/calls/`)
++  )
++    throw new Error("Invalid call location");
++  const callId = decodeURIComponent(callUrl.pathname.slice(callUrl.pathname.lastIndexOf("/") + 1));
++  if (!callId) throw new Error("Missing call id");
++  const answer = await response.text();
++  const sideband = new URL("realtime", baseUrl);
++  sideband.protocol = sideband.protocol === "https:" ? "wss:" : "ws:";
++  sideband.searchParams.set("call_id", callId);
++  const socket = new WebSocket(sideband, { headers: { Authorization: `Bearer ${key}` } });
++  await new Promise<void>((resolve, reject) => {
++    const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
++    const aborted = () => {
++      socket.close();
++      reject(new Error("Sideband connection cancelled"));
++    };
++    if (deadline.aborted) return aborted();
++    deadline.addEventListener("abort", aborted, { once: true });
++    socket.addEventListener(
++      "open",
++      () => {
++        deadline.removeEventListener("abort", aborted);
++        resolve();
++      },
++      { once: true },
++    );
++    socket.addEventListener(
++      "error",
++      () => {
++        deadline.removeEventListener("abort", aborted);
++        reject(new Error("Sideband failed"));
++      },
++      { once: true },
++    );
++  });
++  return { answer, socket };
++}
++
++export const makeWithTransport = Effect.fn("LiveBroker.makeWithTransport")(function* (
++  config: typeof rawRouteConfig,
++  connect: typeof connectRawRoute,
++) {
++  const threads = yield* ThreadManagement.ThreadManagementService;
++  const jobs = yield* FiberSet.make<void>();
++  const run = yield* FiberSet.runtime(jobs)();
++  const sessions = new Map<
++    string,
++    { socket: WebSocket; transcript?: string; transcriptKind?: string }
++  >();
++  yield* Effect.addFinalizer(() =>
++    Effect.sync(() => {
++      for (const session of sessions.values()) session.socket.close();
++      sessions.clear();
++    }),
++  );
++
++  const start = Effect.fn("LiveBroker.start")(function* (input: {
++    threadId: ThreadId;
++    offer: string;
++    managesProviders: boolean;
++  }) {
++    const { key, base } = config();
++    if (!key || !base) return yield* failure();
++    const { thread } = yield* threads
++      .getThreadRecords(input.threadId, [])
++      .pipe(Effect.mapError(failure));
++    const created = yield* Effect.tryPromise({
++      try: (signal) => connect(base, key, input.offer, signal),
++      catch: (cause) => (isLiveError(cause) ? cause : failure()),
++    });
++    const sessionId = SecureRandom.uuidV4Unsafe();
++    const { socket } = created;
++    const session: { socket: WebSocket; transcript?: string; transcriptKind?: string } = { socket };
++    sessions.set(sessionId, session);
++    const seen = new Set<string>();
++    // The sideband socket, not the RPC request fiber, owns this cancellation signal.
++    // oxlint-disable-next-line effecttsgo/abort-controller-in-effect -- socket callbacks signal its closure
++    const closed = new AbortController();
++    const send = (id: string, text: string, channel: "commentary" | "speakable") => {
++      if (socket.readyState !== WebSocket.OPEN) return;
++      // Frameless bidi limits each context append to 500 UTF-8 bytes.
++      for (const chunk of contextChunks(text)) {
++        socket.send(
++          JSON.stringify({
++            type: "delegation.context.append",
++            delegation_item_id: id,
++            channel,
++            content: [{ type: "input_text", text: chunk }],
++          }),
++        );
++      }
++    };
++    socket.addEventListener(
++      "close",
++      () => {
++        closed.abort();
++        sessions.delete(sessionId);
++      },
++      { once: true },
++    );
++    socket.addEventListener("message", (event) => {
++      if (typeof event.data !== "string") return;
++      let payload: unknown;
++      try {
++        payload = JSON.parse(event.data);
++      } catch {
++        return;
++      }
++      if (typeof payload === "object" && payload !== null && "type" in payload) {
++        const type = payload.type;
++        if (
++          (type === "input_transcript.added" || type === "output_transcript.added") &&
++          "item" in payload &&
++          typeof payload.item === "object" &&
++          payload.item !== null &&
++          "text" in payload.item &&
++          typeof payload.item.text === "string"
++        ) {
++          session.transcript = (
++            (session.transcriptKind === type ? (session.transcript ?? "") : "") + payload.item.text
++          ).slice(-8192);
++          session.transcriptKind = type;
++        } else if (
++          type === "turn.done" &&
++          "turn" in payload &&
++          typeof payload.turn === "object" &&
++          payload.turn !== null &&
++          "transcript" in payload.turn &&
++          typeof payload.turn.transcript === "string"
++        ) {
++          session.transcript = payload.turn.transcript.slice(-8192);
++          delete session.transcriptKind;
++        }
++      }
++      const request = delegation(payload);
++      if (!request || seen.has(request.id)) return;
++      seen.add(request.id);
++      if (
++        !input.managesProviders &&
++        isProviderSignOutPrompt({ text: request.text, attachments: [] })
++      ) {
++        send(request.id, "This connection cannot change provider credentials.", "speakable");
++        return;
++      }
++      run(
++        Effect.gen(function* () {
++          const result = yield* threads.sendToThread({
++            projectId: thread.projectId,
++            threadId: input.threadId,
++            commandId: CommandId.make(`command:live:${SecureRandom.uuidV4Unsafe()}`),
++            messageId: MessageId.make(`message:live:${SecureRandom.uuidV4Unsafe()}`),
++            text: request.text,
++            attachments: [],
++            mode: "queue",
++            createdBy: "user",
++            creationSource: "web",
++          });
++          send(
++            request.id,
++            result.delivery === "queued"
++              ? "The request is queued in the thread."
++              : "The request is running in the thread.",
++            "commentary",
++          );
++          const waited = yield* threads.waitForThread({
++            projectId: thread.projectId,
++            threadId: input.threadId,
++            runId: result.run.id,
++            timeoutMs: 3_600_000,
++            untilDelegatedWorkSettled: true,
++          });
++          if (waited.timedOut || !waited.run) {
++            send(request.id, "The request is still running in the thread.", "speakable");
++            return;
++          }
++          const finalRun = waited.resultRun ?? waited.run;
++          const records = yield* threads.getThreadRecords(
++            input.threadId,
++            ["messages", "turnItems"],
++            {
++              messageRoles: ["assistant"],
++              messageRunIds: [finalRun.id],
++              turnItemRunIds: [finalRun.id],
++            },
++          );
++          const finalItem = records.turnItems.findLast(
++            (item) =>
++              item.type === "assistant_message" && item.phase === "final_answer" && !item.streaming,
++          );
++          const messages = records.messages.filter(
++            (message) => message.runId === finalRun.id && !message.streaming,
++          );
++          const answer =
++            (finalItem?.type === "assistant_message"
++              ? messages.find((message) => message.id === finalItem.messageId)
++              : messages.findLast(
++                  (message) =>
++                    !records.turnItems.some(
++                      (item) =>
++                        item.type === "assistant_message" &&
++                        item.messageId === message.id &&
++                        item.phase === "commentary",
++                    ),
++                )
++            )?.text ?? "";
++          send(
++            request.id,
++            answer || `The thread run ended with status ${finalRun.status}.`,
++            "speakable",
++          );
++        }).pipe(
++          Effect.raceFirst(
++            Effect.promise(
++              (signal) =>
++                new Promise<void>((resolve) => {
++                  if (closed.signal.aborted) return resolve();
++                  const onClose = () => resolve();
++                  closed.signal.addEventListener("abort", onClose, { once: true });
++                  signal.addEventListener(
++                    "abort",
++                    () => closed.signal.removeEventListener("abort", onClose),
++                    { once: true },
++                  );
++                }),
++            ),
++          ),
++          Effect.catch(() =>
++            Effect.sync(() =>
++              send(request.id, "The thread could not complete the request.", "speakable"),
++            ),
++          ),
++        ),
++      );
++    });
++    return { sessionId, answer: created.answer };
++  });
++  const stop = Effect.fn("LiveBroker.stop")(function* (input: { sessionId: string }) {
++    const session = sessions.get(input.sessionId);
++    if (!session) return;
++    sessions.delete(input.sessionId);
++    yield* Effect.sync(() => session.socket.close());
++  });
++  const status = (input: { sessionId: string }) => {
++    const session = sessions.get(input.sessionId);
++    return {
++      active: session?.socket.readyState === WebSocket.OPEN,
++      ...(session?.transcript === undefined ? {} : { transcript: session.transcript }),
++    };
++  };
++  return { start, stop, status };
++});
++
++export const make = makeWithTransport(rawRouteConfig, connectRawRoute);
+diff --git a/apps/server/src/observability/RpcInstrumentation.ts b/apps/server/src/observability/RpcInstrumentation.ts
+index 8158f5e96f..23d5e9b32e 100644
+--- a/apps/server/src/observability/RpcInstrumentation.ts
++++ b/apps/server/src/observability/RpcInstrumentation.ts
+@@ -36,6 +36,9 @@ const RPC_AGGREGATES = {
+   [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: "orchestrationV2",
+   [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: "orchestrationV2",
+   [WS_METHODS.projectsMutate]: "orchestration",
++  [WS_METHODS.liveStart]: "live",
++  [WS_METHODS.liveStop]: "live",
++  [WS_METHODS.liveStatus]: "live",
+   [WS_METHODS.serverProbe]: "server",
+   [WS_METHODS.serverGetConfig]: "server",
+   [WS_METHODS.serverGetNpmRelease]: "server",
+diff --git a/apps/server/src/ws.test.ts b/apps/server/src/ws.test.ts
+index 59a7ce45be..92a634ba14 100644
+--- a/apps/server/src/ws.test.ts
++++ b/apps/server/src/ws.test.ts
+@@ -1,6 +1,6 @@
+ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+-import { WebSocket } from "@effect/platform-node/NodeWS";
++import { WebSocket, WebSocketServer } from "@effect/platform-node/NodeWS";
+ // oxlint-disable-next-line effecttsgo/node-builtin-import -- Bind an isolated WebSocket negotiation fixture.
+ import * as NodeHttp from "node:http";
+ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+@@ -1605,107 +1605,115 @@ it.effect("shell snapshots omit idle children and older settled threads only on
+ );
+ 
+ // Build the production RPC layer; unrelated capabilities fail if this test calls them.
+-const layerUnusedConfigRpcServices = Layer.mergeAll(
+-  Layer.mock(BuiltInDrivers.SourceControlDrivers)({ kinds: [], loaded: () => [] }),
+-  Layer.mock(DocumentText.DocumentText)({}),
+-  Layer.mock(ServerSecretStore.ServerSecretStore)({}),
+-  Layer.mock(SecretCheck.SecretCheck)({}),
+-  Layer.mock(WorkspacePaths.WorkspacePaths)({}),
+-  Layer.mock(TraceDiagnostics.TraceDiagnostics)({}),
+-  Layer.mock(TriageService.TriageService)({}),
+-  Layer.mock(TextGenerators.TextGenerators)({}),
+-  Layer.mock(ProjectFaviconResolver.ProjectFaviconResolver)({}),
+-  Layer.mock(ProjectEnrichment.ProjectEnrichmentService)({}),
+-  Layer.mock(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator)({}),
+-  Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({}),
+-  Layer.mock(AcpRegistrySessions.AcpRegistrySessions)({}),
+-  Layer.mock(AgentSessionImporter.AgentSessionImporter)({}),
+-  Layer.mock(AgentSessionScanner.AgentSessionScanner)({}),
+-  Layer.mock(AnalyticsService.AnalyticsService)({}),
+-  Layer.mock(AntigravityInstallation.AntigravityInstallation)({
+-    managedDirectory: "/unused",
+-    supported: true,
+-  }),
+-  Layer.mock(BackgroundPolicy.BackgroundPolicy)({}),
+-  Layer.mock(CheckpointDiffQuery.CheckpointDiffQuery)({}),
+-  Layer.mock(NativeChildWorkQuery.NativeChildWorkQuery)({}),
+-  Layer.mock(CommandOutputHub.CommandOutputHub)({}),
+-  ThreadViewers.layer,
+-  Layer.mock(CodexInstallation.CodexInstallation)({ managedDirectory: "/unused" }),
+-  Layer.mock(DeviceService.DeviceService)({}),
+-  Layer.mock(EnvironmentTheme.EnvironmentThemeService)({}),
+-  Layer.mock(GitWorkflowService.GitWorkflowService)({}),
+-  Layer.mock(HostResources.HostResources)({}),
+-  Layer.mock(McpAppRequests.McpAppRequests)({}),
+-  Layer.mock(McpSignIn.McpSignIn)({}),
+-  Layer.mock(AgentMcpServers.AgentMcpServers)({}),
+-  Layer.mock(ModelManifest.ModelManifest)({}),
+-  Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
+-  Layer.mock(Orchestrator.OrchestratorV2)({}),
+-  Layer.mock(OtlpEndpointCheck.OtlpEndpointCheck)({}),
+-  Layer.mock(PairingGrantStore.PairingGrantStore)({}),
+-  Layer.mock(PeerLinks.PeerLinks)({}),
+-  Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+-  Layer.mock(PeerThreadRelay.PeerThreadRelay)({}),
+-  Layer.mock(PeerClientPairing.PeerClientPairing)({}),
+-  Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+-  Layer.mock(PortScanner.PortDiscovery)({ trackAgent: () => () => undefined }),
+-  Layer.mock(PreviewManager.PreviewManager)({}),
+-  Layer.mock(ProcessDiagnostics.ProcessDiagnostics)({}),
+-  Layer.mock(ProcessResourceMonitor.ProcessResourceMonitor)({}),
+-  Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+-  Layer.mock(ProjectService.ProjectService)({}),
+-  Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
+-  Layer.mock(ProjectStore.ProjectStoreV2)({}),
+-  Layer.mock(ProviderAuthService.ProviderAuthService)({}),
+-  Layer.mock(ProviderInstallation.ProviderInstallation)({}),
+-  Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
+-  Layer.mock(ProviderLatestVersions.ProviderLatestVersions)({}),
+-  Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
+-  Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+-  Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
+-  Layer.mock(PullRequestService.PullRequestService)({}),
+-  Layer.mock(IssueService.IssueService)({}),
+-  Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+-  Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
+-  Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
+-  Layer.mock(RelayClient.RelayClient)({}),
+-  Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+-  Layer.mock(ResourceTelemetry.ResourceTelemetry)({}),
+-  Layer.mock(ReviewService.ReviewService)({}),
+-  Layer.mock(ScheduledTasks.ScheduledTaskService)({}),
+-  Workflows.layerDisabled,
+-  Layer.mock(WorkflowRuntime.WorkflowDefinitions)({}),
+-  Layer.mock(SecretRequests.SecretRequests)({}),
+-  Layer.mock(FeedbackStore.FeedbackStore)({}),
+-  Layer.mock(SecretResolver.SecretResolver)({}),
+-  Layer.mock(GuestShareService.GuestShareService)({}),
+-  Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({}),
+-  Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({}),
+-  Layer.mock(ServerSelfUpdate.ServerSelfUpdate)({}),
+-  Layer.mock(NpmRelease.NpmRelease)({}),
+-  Layer.mock(SessionStore.SessionStore)({ cookieName: "config-test", legacyCookieName: undefined }),
+-  Layer.mock(SourceControlDiscovery.SourceControlDiscovery)({}),
+-  Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
+-  Layer.mock(SourceControlSignIn.SourceControlSignIn)({}),
+-  Layer.mock(StorageCleanup.StorageCleanup)({}),
+-  Layer.mock(DatabaseStorage.DatabaseStorage)({}),
+-  Layer.mock(TerminalManager.TerminalManager)({}),
+-  Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+-  Layer.mock(ThreadManagement.ThreadManagementService)({}),
+-  Layer.mock(ThreadSearch.ThreadSearch)({}),
+-  Layer.mock(UsageService.UsageService)({}),
+-  Layer.mock(VcsProvisioningService.VcsProvisioningService)({}),
+-  Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
+-  Layer.mock(WorkspaceEntries.WorkspaceEntries)({}),
+-  Layer.mock(WorkspaceFolders.WorkspaceFolders)({}),
+-  Layer.mock(TaskFolders.TaskFolders)({}),
+-  Layer.mock(ThreadWorktreeRestore)({}),
+-  Layer.mock(LayoutCommandApprovalWrites.LayoutCommandApprovalWrites)({}),
+-  Layer.mock(WorkspaceFileSystem.WorkspaceFileSystem)({}),
+-  Layer.mock(WorktreeSetupTracker.WorktreeSetupTracker)({}),
+-  FeatureFlags.layerTest(),
+-);
++const makeUnusedConfigRpcServices = (
++  threads = Layer.mock(ThreadManagement.ThreadManagementService)({}),
++) =>
++  Layer.mergeAll(
++    Layer.mock(BuiltInDrivers.SourceControlDrivers)({ kinds: [], loaded: () => [] }),
++    Layer.mock(DocumentText.DocumentText)({}),
++    Layer.mock(ServerSecretStore.ServerSecretStore)({}),
++    Layer.mock(SecretCheck.SecretCheck)({}),
++    Layer.mock(WorkspacePaths.WorkspacePaths)({}),
++    Layer.mock(TraceDiagnostics.TraceDiagnostics)({}),
++    Layer.mock(TriageService.TriageService)({}),
++    Layer.mock(TextGenerators.TextGenerators)({}),
++    Layer.mock(ProjectFaviconResolver.ProjectFaviconResolver)({}),
++    Layer.mock(ProjectEnrichment.ProjectEnrichmentService)({}),
++    Layer.mock(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator)({}),
++    Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({}),
++    Layer.mock(AcpRegistrySessions.AcpRegistrySessions)({}),
++    Layer.mock(AgentSessionImporter.AgentSessionImporter)({}),
++    Layer.mock(AgentSessionScanner.AgentSessionScanner)({}),
++    Layer.mock(AnalyticsService.AnalyticsService)({}),
++    Layer.mock(AntigravityInstallation.AntigravityInstallation)({
++      managedDirectory: "/unused",
++      supported: true,
++    }),
++    Layer.mock(BackgroundPolicy.BackgroundPolicy)({}),
++    Layer.mock(CheckpointDiffQuery.CheckpointDiffQuery)({}),
++    Layer.mock(NativeChildWorkQuery.NativeChildWorkQuery)({}),
++    Layer.mock(CommandOutputHub.CommandOutputHub)({}),
++    ThreadViewers.layer,
++    Layer.mock(CodexInstallation.CodexInstallation)({ managedDirectory: "/unused" }),
++    Layer.mock(DeviceService.DeviceService)({}),
++    Layer.mock(EnvironmentTheme.EnvironmentThemeService)({}),
++    Layer.mock(GitWorkflowService.GitWorkflowService)({}),
++    Layer.mock(HostResources.HostResources)({}),
++    Layer.mock(McpAppRequests.McpAppRequests)({}),
++    Layer.mock(McpSignIn.McpSignIn)({}),
++    Layer.mock(AgentMcpServers.AgentMcpServers)({}),
++    Layer.mock(ModelManifest.ModelManifest)({}),
++    Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
++    Layer.mock(Orchestrator.OrchestratorV2)({}),
++    Layer.mock(OtlpEndpointCheck.OtlpEndpointCheck)({}),
++    Layer.mock(PairingGrantStore.PairingGrantStore)({}),
++    Layer.mock(PeerLinks.PeerLinks)({}),
++    Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
++    Layer.mock(PeerThreadRelay.PeerThreadRelay)({}),
++    Layer.mock(PeerClientPairing.PeerClientPairing)({}),
++    Layer.mock(ThreadHandoff.ThreadHandoff)({}),
++    Layer.mock(PortScanner.PortDiscovery)({ trackAgent: () => () => undefined }),
++    Layer.mock(PreviewManager.PreviewManager)({}),
++    Layer.mock(ProcessDiagnostics.ProcessDiagnostics)({}),
++    Layer.mock(ProcessResourceMonitor.ProcessResourceMonitor)({}),
++    Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
++    Layer.mock(ProjectService.ProjectService)({}),
++    Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
++    Layer.mock(ProjectStore.ProjectStoreV2)({}),
++    Layer.mock(ProviderAuthService.ProviderAuthService)({}),
++    Layer.mock(ProviderInstallation.ProviderInstallation)({}),
++    Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
++    Layer.mock(ProviderLatestVersions.ProviderLatestVersions)({}),
++    Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
++    Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
++    Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
++    Layer.mock(PullRequestService.PullRequestService)({}),
++    Layer.mock(IssueService.IssueService)({}),
++    Layer.mock(ThreadIssueService.ThreadIssueService)({}),
++    Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
++    Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
++    Layer.mock(RelayClient.RelayClient)({}),
++    Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
++    Layer.mock(ResourceTelemetry.ResourceTelemetry)({}),
++    Layer.mock(ReviewService.ReviewService)({}),
++    Layer.mock(ScheduledTasks.ScheduledTaskService)({}),
++    Workflows.layerDisabled,
++    Layer.mock(WorkflowRuntime.WorkflowDefinitions)({}),
++    Layer.mock(SecretRequests.SecretRequests)({}),
++    Layer.mock(FeedbackStore.FeedbackStore)({}),
++    Layer.mock(SecretResolver.SecretResolver)({}),
++    Layer.mock(GuestShareService.GuestShareService)({}),
++    Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({}),
++    Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({}),
++    Layer.mock(ServerSelfUpdate.ServerSelfUpdate)({}),
++    Layer.mock(NpmRelease.NpmRelease)({}),
++    Layer.mock(SessionStore.SessionStore)({
++      cookieName: "config-test",
++      legacyCookieName: undefined,
++    }),
++    Layer.mock(SourceControlDiscovery.SourceControlDiscovery)({}),
++    Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
++    Layer.mock(SourceControlSignIn.SourceControlSignIn)({}),
++    Layer.mock(StorageCleanup.StorageCleanup)({}),
++    Layer.mock(DatabaseStorage.DatabaseStorage)({}),
++    Layer.mock(TerminalManager.TerminalManager)({}),
++    Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
++    threads,
++    Layer.mock(ThreadSearch.ThreadSearch)({}),
++    Layer.mock(UsageService.UsageService)({}),
++    Layer.mock(VcsProvisioningService.VcsProvisioningService)({}),
++    Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
++    Layer.mock(WorkspaceEntries.WorkspaceEntries)({}),
++    Layer.mock(WorkspaceFolders.WorkspaceFolders)({}),
++    Layer.mock(TaskFolders.TaskFolders)({}),
++    Layer.mock(ThreadWorktreeRestore)({}),
++    Layer.mock(LayoutCommandApprovalWrites.LayoutCommandApprovalWrites)({}),
++    Layer.mock(WorkspaceFileSystem.WorkspaceFileSystem)({}),
++    Layer.mock(WorktreeSetupTracker.WorktreeSetupTracker)({}),
++    FeatureFlags.layerTest(),
++  );
++
++const layerUnusedConfigRpcServices = makeUnusedConfigRpcServices();
+ 
+ const layerConfigSources = Layer.mergeAll(
+   Keybindings.layer,
+@@ -1815,6 +1823,198 @@ it.live.each([
+     }).pipe(Effect.scoped),
+ );
+ 
++function setLiveTestEnvironment(base: string) {
++  const oldKey = process.env.RAWROUTE_API_KEY;
++  const oldBase = process.env.RAWROUTE_BASE_URL;
++  process.env.RAWROUTE_API_KEY = "test-only";
++  process.env.RAWROUTE_BASE_URL = base;
++  return () => {
++    if (oldKey === undefined) delete process.env.RAWROUTE_API_KEY;
++    else process.env.RAWROUTE_API_KEY = oldKey;
++    if (oldBase === undefined) delete process.env.RAWROUTE_BASE_URL;
++    else process.env.RAWROUTE_BASE_URL = oldBase;
++  };
++}
++
++it.live("keeps the live broker scoped to the real RPC connection", () =>
++  Effect.gen(function* () {
++    let sideband!: WebSocket;
++    let sidebandClosed!: () => void;
++    const closed = new Promise<void>((resolve) => {
++      sidebandClosed = resolve;
++    });
++    const upstream = NodeHttp.createServer((_request, response) => {
++      response.writeHead(201, {
++        "content-type": "application/sdp",
++        location: "/v1/realtime/calls/test-call",
++      });
++      response.end("answer-sdp");
++    });
++    const sidebands = new WebSocketServer({ noServer: true });
++    upstream.on("upgrade", (request, socket, head) =>
++      sidebands.handleUpgrade(request, socket, head, (ws) => {
++        sideband = ws;
++        ws.once("close", sidebandClosed);
++      }),
++    );
++    yield* Effect.acquireRelease(
++      Effect.promise(
++        () => new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve)),
++      ),
++      () =>
++        Effect.promise(
++          () =>
++            new Promise<void>((resolve) => {
++              sidebands.close();
++              upstream.close(() => resolve());
++            }),
++        ),
++    );
++    const address = upstream.address();
++    if (!address || typeof address === "string") return yield* Effect.die("Missing upstream port");
++    yield* Effect.acquireRelease(
++      Effect.sync(() => setLiveTestEnvironment(`http://127.0.0.1:${address.port}/v1`)),
++      (restore) => Effect.sync(restore),
++    );
++    let submitted!: (text: string) => void;
++    const dispatched = new Promise<string>((resolve) => {
++      submitted = resolve;
++    });
++    let waitingStarted!: () => void;
++    let waitingFinished!: () => void;
++    const waiting = new Promise<void>((resolve) => {
++      waitingStarted = resolve;
++    });
++    const interrupted = new Promise<void>((resolve) => {
++      waitingFinished = resolve;
++    });
++    const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
++      getThreadRecords: () =>
++        Effect.succeed({ thread: { projectId: ProjectId.make("project-live") } } as never),
++      sendToThread: (input) =>
++        Effect.sync(() => {
++          submitted(input.text);
++          return { delivery: "queued", run: { id: RunId.make("run-live") } } as never;
++        }),
++      waitForThread: () =>
++        Effect.sync(waitingStarted).pipe(
++          Effect.andThen(Effect.never),
++          Effect.ensuring(Effect.sync(waitingFinished)),
++        ),
++    });
++    const services = Layer.mergeAll(
++      makeUnusedConfigRpcServices(threads),
++      Layer.mock(ServerBrowser.ServerBrowser)({
++        profileReporter: Effect.succeed(() => Effect.void),
++      }),
++      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
++        authenticateWebSocketUpgrade: () =>
++          Effect.succeed({
++            sessionId: AuthSessionId.make("live-scope"),
++            subject: "one-time-token",
++            method: "bearer-access-token",
++            scopes: [AuthOrchestrationOperateScope],
++          }),
++      }),
++      Layer.mock(SessionStore.SessionStore)({
++        cookieName: "live-scope",
++        legacyCookieName: undefined,
++        markConnected: () => Effect.void,
++        markDisconnected: () => Effect.void,
++        awaitInvalidation: () => Effect.never,
++      }),
++      Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
++      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: process.cwd() }),
++      Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
++      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
++      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
++      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
++      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
++      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
++      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
++      Layer.mock(VcsProcess.VcsProcess)({
++        run: (input) =>
++          Effect.fail(
++            new VcsProcessSpawnError({
++              operation: input.operation,
++              command: input.command,
++              cwd: input.cwd,
++              cause: "unused",
++            }),
++          ),
++      }),
++      ProviderInstallationGate.layer,
++      FetchHttpClient.layer,
++    );
++    const context = yield* Layer.build(
++      HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
++        Layer.provideMerge(
++          NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
++        ),
++        Layer.provide(services),
++        Layer.provide(layerConfigSources),
++      ),
++    );
++    const origin = HttpServer.formatAddress(
++      Context.get(context, HttpServer.HttpServer).address,
++    ).replace(/^http/, "ws");
++    const client = yield* Effect.acquireRelease(
++      Effect.sync(
++        () =>
++          new WebSocket(
++            `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
++            { origin: "t3code://app" },
++          ),
++      ),
++      (ws) => Effect.sync(() => ws.terminate()),
++    );
++    yield* Effect.promise(
++      () =>
++        new Promise<void>((resolve, reject) => {
++          client.once("open", resolve);
++          client.once("error", reject);
++        }),
++    );
++    const started = new Promise<string>((resolve, reject) => {
++      client.once("message", (data) => {
++        try {
++          resolve(data.toString());
++        } catch (error) {
++          reject(error);
++        }
++      });
++    });
++    client.send(
++      JSON.stringify({
++        _tag: "Request",
++        id: "1",
++        tag: WS_METHODS.liveStart,
++        payload: { threadId: "thread-live", offer: "offer-sdp" },
++        headers: [],
++      }),
++    );
++    const response = yield* Effect.promise(() => started);
++    assert.include(response, "answer-sdp");
++    sideband.send(
++      JSON.stringify({
++        type: "delegation.created",
++        item: {
++          type: "delegation",
++          target: "client",
++          id: "d1",
++          content: [{ type: "input_text", text: "run after start" }],
++        },
++      }),
++    );
++    assert.equal(yield* Effect.promise(() => dispatched), "run after start");
++    yield* Effect.promise(() => waiting);
++    client.close();
++    yield* Effect.promise(() => closed);
++    yield* Effect.promise(() => interrupted);
++    assert.equal(sideband.readyState, WebSocket.CLOSED);
++  }).pipe(Effect.scoped),
++);
++
+ it.effect.each([
+   "pending",
+   "cached",
+diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
+index 75f56d0010..a4542dfe57 100644
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -23,6 +23,7 @@ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+ import * as PeerLinks from "./peer/PeerLinks.ts";
+ import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
+ import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
++import * as LiveBroker from "./live/LiveBroker.ts";
+ 
+ import * as DateTime from "effect/DateTime";
+ import * as Duration from "effect/Duration";
+@@ -2022,6 +2023,7 @@ export const layerWsRpc = (
+   Layer.effectContext(
+     Effect.gen(function* () {
+       const currentSessionId = currentSession.sessionId;
++      const liveBroker = yield* LiveBroker.make;
+       const sql = yield* SqlClient.SqlClient;
+       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+       const intakeContext = yield* Effect.context<
+@@ -2675,6 +2677,13 @@ export const layerWsRpc = (
+       );
+ 
+       const handlers = ServerWsRpcGroup.of({
++        [WS_METHODS.liveStart]: (input) =>
++          liveBroker.start({
++            ...input,
++            managesProviders: currentSession.scopes.includes(AuthProvidersManageScope),
++          }),
++        [WS_METHODS.liveStop]: (input) => liveBroker.stop(input),
++        [WS_METHODS.liveStatus]: (input) => Effect.sync(() => liveBroker.status(input)),
+         [WS_METHODS.issuesList]: (input) => issues.list(input),
+         [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
+         [WS_METHODS.issuesComments]: (input) => issues.comments(input),
+@@ -4788,7 +4797,7 @@ export const layer = Layer.unwrap(
+         const ackWindow = parseSocketAckWindow(
+           url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM),
+         );
+-        const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
++        return yield* Effect.gen(function* () {
+           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
+           yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
+             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol, { ackWindow })),
+@@ -4814,7 +4823,34 @@ export const layer = Layer.unwrap(
+             ),
+             Effect.forkScoped,
+           );
+-          return httpEffect;
++          const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
++          const framedRpcWebSocketHttpEffect = httpEffect.pipe(
++            Effect.provideService(
++              HttpServerRequest.HttpServerRequest,
++              Object.create(request, {
++                upgrade: {
++                  value: Effect.map(request.upgrade, (socket) =>
++                    withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
++                  ),
++                },
++              }),
++            ),
++          );
++          return yield* Effect.acquireUseRelease(
++            sessions.markConnected(session.sessionId),
++            () =>
++              Effect.raceFirst(
++                framedRpcWebSocketHttpEffect,
++                sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint).pipe(
++                  Effect.as(HttpServerResponse.empty()),
++                  Effect.catchTags({
++                    SessionCredentialVerificationError: (error) =>
++                      failEnvironmentInternal("internal_error", error),
++                  }),
++                ),
++              ),
++            () => sessions.markDisconnected(session.sessionId),
++          );
+         }).pipe(
+           Effect.provide(
+             layerWsRpc(
+@@ -4879,36 +4915,6 @@ export const layer = Layer.unwrap(
+             ),
+           ),
+         );
+-        const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
+-        const framedRpcWebSocketHttpEffect = rpcWebSocketHttpEffect.pipe(
+-          Effect.provideService(
+-            HttpServerRequest.HttpServerRequest,
+-            // The RPC server upgrades the request itself, so its socket is
+-            // wrapped through the request it reads.
+-            Object.create(request, {
+-              upgrade: {
+-                value: Effect.map(request.upgrade, (socket) =>
+-                  withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+-                ),
+-              },
+-            }),
+-          ),
+-        );
+-        return yield* Effect.acquireUseRelease(
+-          sessions.markConnected(session.sessionId),
+-          () =>
+-            Effect.raceFirst(
+-              framedRpcWebSocketHttpEffect,
+-              sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint).pipe(
+-                Effect.as(HttpServerResponse.empty()),
+-                Effect.catchTags({
+-                  SessionCredentialVerificationError: (error) =>
+-                    failEnvironmentInternal("internal_error", error),
+-                }),
+-              ),
+-            ),
+-          () => sessions.markDisconnected(session.sessionId),
+-        );
+       }).pipe(
+         Effect.catchTags({
+           EnvironmentAuthInvalidError: HttpServerRespondable.toResponse,
+diff --git a/packages/contracts/src/clientRpcPermissions.ts b/packages/contracts/src/clientRpcPermissions.ts
+index ad0e49044f..4ec037feb5 100644
+--- a/packages/contracts/src/clientRpcPermissions.ts
++++ b/packages/contracts/src/clientRpcPermissions.ts
+@@ -19,6 +19,9 @@ import { WS_METHODS } from "./rpc.ts";
+ 
+ /** Incremental client enforcement; the server still authorizes every request. */
+ export const CLIENT_GUARDED_RPC_SCOPES = {
++  [WS_METHODS.liveStart]: AuthOrchestrationOperateScope,
++  [WS_METHODS.liveStop]: AuthOrchestrationOperateScope,
++  [WS_METHODS.liveStatus]: AuthOrchestrationOperateScope,
+   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
+   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
+   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
+diff --git a/packages/contracts/src/rpc.ts b/packages/contracts/src/rpc.ts
+index b8786c6630..43dae7839c 100644
+--- a/packages/contracts/src/rpc.ts
++++ b/packages/contracts/src/rpc.ts
+@@ -622,6 +622,9 @@ export const WS_METHODS = {
+   deviceAction: "device.action",
+ 
+   serverProbe: "server.probe",
++  liveStart: "live.start",
++  liveStop: "live.stop",
++  liveStatus: "live.status",
+   serverGetConfig: "server.getConfig",
+   serverGetNpmRelease: "server.getNpmRelease",
+   serverRefreshProviders: "server.refreshProviders",
+@@ -801,6 +804,30 @@ const WsServerRemoveKeybindingRpc = Rpc.make(WS_METHODS.serverRemoveKeybinding,
+   error: Schema.Union([KeybindingsConfigError, EnvironmentAuthorizationError]),
+ });
+ 
++export class LiveError extends Schema.TaggedError<LiveError>()("LiveError", {
++  message: Schema.String,
++}) {}
++
++const WsLiveStartRpc = Rpc.make(WS_METHODS.liveStart, {
++  payload: Schema.Struct({
++    threadId: ThreadId,
++    offer: Schema.String.check(Schema.isMaxLength(131072)),
++  }),
++  success: Schema.Struct({ sessionId: Schema.String, answer: Schema.String }),
++  error: Schema.Union([LiveError, EnvironmentAuthorizationError]),
++});
++const WsLiveStopRpc = Rpc.make(WS_METHODS.liveStop, {
++  payload: Schema.Struct({ sessionId: Schema.String }),
++  success: Schema.Void,
++  error: Schema.Union([LiveError, EnvironmentAuthorizationError]),
++});
++
++const WsLiveStatusRpc = Rpc.make(WS_METHODS.liveStatus, {
++  payload: Schema.Struct({ sessionId: Schema.String }),
++  success: Schema.Struct({ active: Schema.Boolean, transcript: Schema.optionalKey(Schema.String) }),
++  error: EnvironmentAuthorizationError,
++});
++
+ const WsServerProbeRpc = Rpc.make(WS_METHODS.serverProbe, {
+   payload: Schema.Struct({}),
+   success: Schema.Struct({
+@@ -2711,6 +2738,9 @@ export const WsRpcGroup = RpcGroup.make(
+   WsIssueTrackersConnectRpc,
+   WsIssueTrackersBindProjectRpc,
+   WsGuestShareCreateRpc,
++  WsLiveStartRpc,
++  WsLiveStopRpc,
++  WsLiveStatusRpc,
+   WsServerProbeRpc,
+   WsServerGetConfigRpc,
+   WsServerRefreshProvidersRpc,

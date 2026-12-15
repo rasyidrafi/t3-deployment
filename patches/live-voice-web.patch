@@ -1,0 +1,621 @@
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 40a4e2526c..9a0d72d0b9 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -1,3 +1,4 @@
++import { LiveCall } from "./LiveCall";
+ import { copySnapshot } from "./copySnapshot";
+ import { VoiceInputSetup } from "./VoiceInputSetup";
+ import { useComposerTypingGuard } from "./useComposerTypingGuard";
+@@ -4950,6 +4951,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                     keepFullHistory={props.keepFullHistory}
+                     onToggleKeepFullHistory={props.onToggleKeepFullHistory}
+                   >
++                    {routeKind === "server" &&
++                    activeThreadId &&
++                    activeThread &&
++                    !hiddenThread &&
++                    !environmentUnavailable &&
++                    Option.isSome(preparedConnection) ? (
++                      <LiveCall
++                        key={`${environmentId}:${activeThreadId}`}
++                        environmentId={environmentId}
++                        threadId={activeThreadId}
++                      />
++                    ) : null}
+                     {speechControls}
+                     <VoiceInputSetup
+                       environmentId={speechInput.transcriptionEnvironmentId}
+diff --git a/apps/web/src/components/chat/LiveCall.browser.test.tsx b/apps/web/src/components/chat/LiveCall.browser.test.tsx
+new file mode 100644
+index 0000000000..19d76ac315
+--- /dev/null
++++ b/apps/web/src/components/chat/LiveCall.browser.test.tsx
+@@ -0,0 +1,106 @@
++import { EnvironmentId, ThreadId } from "@t3tools/contracts";
++import { expect, it, vi } from "vite-plus/test";
++import { act, render } from "../../../test/render";
++import { LiveCall } from "./LiveCall";
++
++const mocks = vi.hoisted(() => ({
++  start: vi.fn(),
++  stop: vi.fn(),
++  status: vi.fn(),
++  startCommand: { permissionAtom: () => null },
++  stopCommand: {},
++  statusCommand: {},
++}));
++// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- isolate WebRTC controls from the environment transport
++vi.mock(import("@effect/atom-react"), async (original) => ({
++  ...(await original()),
++  useAtomValue: (() => true) as never,
++}));
++// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- isolate WebRTC controls from the environment transport
++vi.mock(import("~/state/live"), () => ({
++  liveStart: mocks.startCommand as never,
++  liveStop: mocks.stopCommand as never,
++  liveStatus: mocks.statusCommand as never,
++}));
++// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- isolate WebRTC controls from the environment transport
++vi.mock(import("~/state/use-atom-command"), () => ({
++  useAtomCommand: ((command: unknown) =>
++    command === mocks.startCommand
++      ? mocks.start
++      : command === mocks.stopCommand
++        ? mocks.stop
++        : mocks.status) as never,
++}));
++
++it("negotiates audio, mutes the microphone and retries blocked playback", async () => {
++  using _cleanup = {
++    [Symbol.dispose]: () => {
++      vi.restoreAllMocks();
++      vi.unstubAllGlobals();
++    },
++  };
++  const track = { enabled: true, stop: vi.fn() };
++  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
++  const peer = {
++    connectionState: "new",
++    localDescription: { sdp: "offer" },
++    ontrack: null as ((event: unknown) => void) | null,
++    onconnectionstatechange: null as (() => void) | null,
++    addTrack: vi.fn(),
++    createDataChannel: vi.fn(() => ({ onmessage: null })),
++    createOffer: vi.fn(async () => ({ type: "offer", sdp: "offer" })),
++    setLocalDescription: vi.fn(async () => {}),
++    setRemoteDescription: vi.fn(async () => {}),
++    close: vi.fn(),
++  };
++  vi.stubGlobal(
++    "RTCPeerConnection",
++    vi.fn(function () {
++      return peer;
++    }),
++  );
++  vi.spyOn(navigator.mediaDevices, "getUserMedia").mockResolvedValue(
++    stream as unknown as MediaStream,
++  );
++  const play = vi
++    .spyOn(HTMLMediaElement.prototype, "play")
++    .mockRejectedValueOnce(new Error("blocked"))
++    .mockResolvedValue(undefined);
++  mocks.start.mockResolvedValue({
++    _tag: "Success",
++    value: { sessionId: "session", answer: "answer" },
++  });
++  mocks.stop.mockResolvedValue({ _tag: "Success", value: undefined });
++  await using screen = await render(
++    <LiveCall
++      environmentId={EnvironmentId.make("environment")}
++      threadId={ThreadId.make("thread")}
++    />,
++  );
++  await screen.getByRole("button", { name: "Start live call" }).click();
++  await expect
++    .poll(() => peer.setRemoteDescription)
++    .toHaveBeenCalledWith({ type: "answer", sdp: "answer" });
++  expect(mocks.start).toHaveBeenCalledWith({
++    environmentId: "environment",
++    input: { threadId: "thread", offer: "offer" },
++  });
++  await act(() => {
++    peer.connectionState = "connected";
++    peer.onconnectionstatechange?.();
++    peer.ontrack?.({ streams: [new MediaStream()] });
++  });
++  await screen.getByRole("button", { name: "Mute microphone" }).click();
++  expect(track.enabled).toBe(false);
++  await screen.getByRole("button", { name: "Unmute microphone" }).click();
++  expect(track.enabled).toBe(true);
++  await screen.getByRole("button", { name: "Play call audio" }).click();
++  expect(play).toHaveBeenCalledTimes(2);
++  await screen.getByRole("button", { name: "End live call" }).click();
++  expect(track.stop).toHaveBeenCalledOnce();
++  expect(peer.close).toHaveBeenCalledOnce();
++  expect(mocks.stop).toHaveBeenCalledWith({
++    environmentId: "environment",
++    input: { sessionId: "session" },
++  });
++});
+diff --git a/apps/web/src/components/chat/LiveCall.tsx b/apps/web/src/components/chat/LiveCall.tsx
+new file mode 100644
+index 0000000000..a7bc094ff2
+--- /dev/null
++++ b/apps/web/src/components/chat/LiveCall.tsx
+@@ -0,0 +1,231 @@
++import { useEffect, useRef, useState } from "react";
++import { useAtomValue } from "@effect/atom-react";
++import { LiveError, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
++import * as Cause from "effect/Cause";
++import * as Schema from "effect/Schema";
++import { useGT } from "gt-react";
++import { MicIcon, MicOffIcon, PhoneIcon, PhoneOffIcon } from "lucide-react";
++import { liveStart, liveStatus, liveStop } from "~/state/live";
++import { useAtomCommand } from "~/state/use-atom-command";
++import { Button } from "../ui/button";
++
++import { LiveCallResources, liveTranscriptEvent } from "./liveCallResources";
++
++const isLiveError = Schema.is(LiveError);
++
++export function LiveCall({
++  environmentId,
++  threadId,
++}: {
++  environmentId: EnvironmentId;
++  threadId: ThreadId;
++}) {
++  const gt = useGT();
++  const allowed = useAtomValue(liveStart.permissionAtom(environmentId));
++  const startRpc = useAtomCommand(liveStart, { reportFailure: false });
++  const statusRpc = useAtomCommand(liveStatus, { reportFailure: false });
++  const stopRpc = useAtomCommand(liveStop, { reportFailure: false });
++  const callRef = useRef<LiveCallResources | null>(null);
++  const audioRef = useRef<HTMLAudioElement>(null);
++  const [status, setStatus] = useState<"idle" | "connecting" | "connected" | "error">("idle");
++  const [error, setError] = useState<string | null>(null);
++  const [playbackBlocked, setPlaybackBlocked] = useState(false);
++  const [muted, setMuted] = useState(false);
++  const [transcript, setTranscript] = useState("");
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- release the microphone and server session on unmount
++  useEffect(
++    () => () => {
++      if (callRef.current) callRef.current.close();
++    },
++    [],
++  );
++
++  async function start() {
++    if (callRef.current) return;
++    const call = new LiveCallResources((sessionId) => {
++      void stopRpc({ environmentId, input: { sessionId } });
++    });
++    callRef.current = call;
++    setStatus("connecting");
++    setError(null);
++    setPlaybackBlocked(false);
++    setTranscript("");
++    setMuted(false);
++    try {
++      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
++      if (call.closed) {
++        stream.getTracks().forEach((track) => track.stop());
++        return;
++      }
++      call.stream = stream;
++      const peer = new RTCPeerConnection();
++      call.peer = peer;
++      stream.getTracks().forEach((track) => peer.addTrack(track, stream));
++      peer.ontrack = (event) => {
++        if (!call.closed && audioRef.current) {
++          audioRef.current.srcObject = event.streams[0] ?? new MediaStream([event.track]);
++          void audioRef.current.play().then(
++            () => {
++              if (!call.closed) setPlaybackBlocked(false);
++            },
++            () => {
++              if (!call.closed) setPlaybackBlocked(true);
++            },
++          );
++        }
++      };
++      peer.onconnectionstatechange = () => {
++        if (call.closed) return;
++        if (peer.connectionState === "connected") setStatus("connected");
++        if (
++          peer.connectionState === "failed" ||
++          peer.connectionState === "closed" ||
++          peer.connectionState === "disconnected"
++        ) {
++          call.close();
++          callRef.current = null;
++          setStatus("error");
++        }
++      };
++      const channel = peer.createDataChannel("oai-events");
++      channel.onmessage = (event) => {
++        if (call.closed || typeof event.data !== "string") return;
++        try {
++          const update = liveTranscriptEvent(JSON.parse(event.data));
++          if (update)
++            setTranscript((value) =>
++              (update.replace ? update.text : value + update.text).slice(-2000),
++            );
++        } catch {
++          /* Ignore non-JSON data channel messages. */
++        }
++      };
++      const offer = await peer.createOffer();
++      await peer.setLocalDescription(offer);
++      if (call.closed) return;
++      const sdp = peer.localDescription?.sdp;
++      if (!sdp) throw new Error("Missing offer");
++      const result = await startRpc({ environmentId, input: { threadId, offer: sdp } });
++      if (result._tag === "Failure") {
++        const cause = Cause.squash(result.cause);
++        if (isLiveError(cause)) throw cause;
++        throw new Error("Live call could not start");
++      }
++      call.setSession(result.value.sessionId);
++      if (call.closed) return;
++      const sessionId = result.value.sessionId;
++      call.pollStatus(
++        async (signal) => {
++          const result = await statusRpc({ environmentId, input: { sessionId } }, { signal });
++          if (result._tag === "Failure" || signal.aborted || call.closed) return null;
++          if (
++            !call.closed &&
++            "transcript" in result.value &&
++            typeof result.value.transcript === "string"
++          )
++            setTranscript(result.value.transcript.slice(-2000));
++          return result.value.active;
++        },
++        (reason) => {
++          if (callRef.current !== call) return;
++          callRef.current = null;
++          if (audioRef.current) audioRef.current.srcObject = null;
++          setError(
++            reason === "ended"
++              ? gt`Live call ended. Start a new call to reconnect.`
++              : gt`Live call connection was lost. Start a new call to reconnect.`,
++          );
++          setStatus("error");
++        },
++      );
++      await peer.setRemoteDescription({ type: "answer", sdp: result.value.answer });
++    } catch (cause) {
++      if (!call.closed) {
++        call.close();
++        callRef.current = null;
++        if (audioRef.current) audioRef.current.srcObject = null;
++        setError(isLiveError(cause) ? cause.message : null);
++        setStatus("error");
++      }
++    }
++  }
++
++  function end() {
++    if (callRef.current) callRef.current.close();
++    callRef.current = null;
++    if (audioRef.current) audioRef.current.srcObject = null;
++    setStatus("idle");
++    setMuted(false);
++  }
++  function retryPlayback() {
++    const call = callRef.current;
++    if (!call || !audioRef.current) return;
++    void audioRef.current.play().then(
++      () => {
++        if (!call.closed) setPlaybackBlocked(false);
++      },
++      () => {
++        if (!call.closed) setPlaybackBlocked(true);
++      },
++    );
++  }
++  function toggleMute() {
++    const next = !muted;
++    callRef.current?.stream?.getAudioTracks().forEach((track) => {
++      track.enabled = !next;
++    });
++    setMuted(next);
++  }
++  return (
++    <div className="relative flex items-center gap-1">
++      <audio ref={audioRef} autoPlay />
++      {status === "idle" || status === "error" ? (
++        <Button
++          variant="ghost"
++          size="icon-sm"
++          disabled={!allowed}
++          onClick={() => void start()}
++          aria-label={gt`Start live call`}
++          title={gt`Start live call`}
++        >
++          <PhoneIcon />
++        </Button>
++      ) : (
++        <>
++          <span role="status" className="text-xs text-muted-foreground">
++            {status === "connecting" ? gt`Connecting…` : gt`Live`}
++          </span>
++          <Button
++            variant="ghost"
++            size="icon-sm"
++            onClick={toggleMute}
++            disabled={status === "connecting"}
++            aria-label={muted ? gt`Unmute microphone` : gt`Mute microphone`}
++          >
++            {muted ? <MicOffIcon /> : <MicIcon />}
++          </Button>
++          <Button variant="ghost" size="icon-sm" onClick={end} aria-label={gt`End live call`}>
++            <PhoneOffIcon />
++          </Button>
++        </>
++      )}
++      {playbackBlocked && status !== "idle" && status !== "error" ? (
++        <Button variant="ghost" size="sm" onClick={retryPlayback}>{gt`Play call audio`}</Button>
++      ) : null}
++      {status === "error" ? (
++        <span role="alert" className="text-xs text-destructive">
++          {error ?? gt`Live call failed`}
++        </span>
++      ) : null}
++      {transcript && status !== "idle" && status !== "error" ? (
++        <div
++          aria-live="polite"
++          className="absolute right-0 bottom-full z-20 mb-2 max-h-32 w-64 overflow-auto rounded-md bg-popover p-2 text-xs shadow-md"
++        >
++          {transcript}
++        </div>
++      ) : null}
++    </div>
++  );
++}
+diff --git a/apps/web/src/components/chat/liveCallResources.test.ts b/apps/web/src/components/chat/liveCallResources.test.ts
+new file mode 100644
+index 0000000000..c07f7225f0
+--- /dev/null
++++ b/apps/web/src/components/chat/liveCallResources.test.ts
+@@ -0,0 +1,107 @@
++import { describe, expect, it, vi } from "vite-plus/test";
++import { LiveCallResources, liveTranscriptEvent } from "./liveCallResources";
++
++describe("live call cleanup", () => {
++  it("stops media and the server session only once", () => {
++    const stop = vi.fn();
++    const stopTrack = vi.fn();
++    const closePeer = vi.fn();
++    const call = new LiveCallResources(stop);
++    call.stream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream;
++    call.peer = { close: closePeer } as unknown as RTCPeerConnection;
++    call.setSession("session");
++    call.close();
++    call.close();
++    expect(stopTrack).toHaveBeenCalledOnce();
++    expect(closePeer).toHaveBeenCalledOnce();
++    expect(stop).toHaveBeenCalledExactlyOnceWith("session");
++  });
++
++  it("stops a session returned after its call was closed", () => {
++    const stop = vi.fn();
++    const call = new LiveCallResources(stop);
++    call.close();
++    call.setSession("late");
++    expect(stop).toHaveBeenCalledExactlyOnceWith("late");
++  });
++  it("closes media when the broker reports that the session ended", async () => {
++    vi.useFakeTimers();
++    try {
++      const stop = vi.fn();
++      const stopTrack = vi.fn();
++      const closePeer = vi.fn();
++      const inactive = vi.fn();
++      const call = new LiveCallResources(stop);
++      call.stream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream;
++      call.peer = { close: closePeer } as unknown as RTCPeerConnection;
++      call.setSession("session");
++      const check = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
++      call.pollStatus(check, inactive);
++      await vi.advanceTimersByTimeAsync(10_000);
++      expect(check).toHaveBeenCalledTimes(2);
++      expect(stopTrack).toHaveBeenCalledOnce();
++      expect(closePeer).toHaveBeenCalledOnce();
++      expect(stop).toHaveBeenCalledExactlyOnceWith("session");
++      expect(inactive).toHaveBeenCalledOnce();
++      await vi.advanceTimersByTimeAsync(10_000);
++      expect(check).toHaveBeenCalledTimes(2);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it("ignores an inactive response that arrives after the call is closed", async () => {
++    vi.useFakeTimers();
++    try {
++      let resolve!: (active: boolean) => void;
++      const pending = new Promise<boolean>((done) => {
++        resolve = done;
++      });
++      const inactive = vi.fn();
++      const call = new LiveCallResources(vi.fn());
++      call.pollStatus(() => pending, inactive);
++      await vi.advanceTimersByTimeAsync(5000);
++      call.close();
++      resolve(false);
++      await vi.advanceTimersByTimeAsync(0);
++      expect(inactive).not.toHaveBeenCalled();
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++  it("closes a call after repeated status timeouts and aborts each request", async () => {
++    vi.useFakeTimers();
++    try {
++      const stopTrack = vi.fn();
++      const inactive = vi.fn();
++      const signals: AbortSignal[] = [];
++      const call = new LiveCallResources(vi.fn());
++      call.stream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream;
++      call.pollStatus((signal) => {
++        signals.push(signal);
++        return new Promise(() => {});
++      }, inactive);
++      await vi.advanceTimersByTimeAsync(30_000);
++      expect(signals).toHaveLength(3);
++      expect(signals.every((signal) => signal.aborted)).toBe(true);
++      expect(stopTrack).toHaveBeenCalledOnce();
++      expect(inactive).toHaveBeenCalledExactlyOnceWith("unavailable");
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it("reads GPT Live V3 transcript events", () => {
++    expect(
++      liveTranscriptEvent({ type: "input_transcript.added", item: { text: "hello" } }),
++    ).toEqual({ text: "\nhello\n", replace: false });
++    expect(liveTranscriptEvent({ type: "output_transcript.added", item: { text: "hi" } })).toEqual({
++      text: "\nhi\n",
++      replace: false,
++    });
++    expect(liveTranscriptEvent({ type: "turn.done", turn: { transcript: "complete" } })).toEqual({
++      text: "complete",
++      replace: true,
++    });
++  });
++});
+diff --git a/apps/web/src/components/chat/liveCallResources.ts b/apps/web/src/components/chat/liveCallResources.ts
+new file mode 100644
+index 0000000000..91f1b5814b
+--- /dev/null
++++ b/apps/web/src/components/chat/liveCallResources.ts
+@@ -0,0 +1,102 @@
++export class LiveCallResources {
++  closed = false;
++  peer: RTCPeerConnection | null = null;
++  stream: MediaStream | null = null;
++  private sessionId: string | null = null;
++  private timer: ReturnType<typeof setTimeout> | null = null;
++  private statusController: AbortController | null = null;
++
++  constructor(private readonly stop: (id: string) => void) {}
++
++  setSession(id: string) {
++    if (this.closed) this.stop(id);
++    else this.sessionId = id;
++  }
++
++  pollStatus(
++    check: (signal: AbortSignal) => Promise<boolean | null>,
++    onInactive: (reason: "ended" | "unavailable") => void,
++  ) {
++    let failures = 0;
++    const poll = async () => {
++      if (this.closed) return;
++      const controller = new AbortController();
++      this.statusController = controller;
++      let timeout: ReturnType<typeof setTimeout> | undefined;
++      let active: boolean | null = null;
++      try {
++        active = await Promise.race([
++          check(controller.signal),
++          new Promise<null>((resolve) => {
++            timeout = setTimeout(() => {
++              controller.abort();
++              resolve(null);
++            }, 5000);
++          }),
++        ]);
++      } catch {
++        active = null;
++      }
++      if (timeout !== undefined) clearTimeout(timeout);
++      if (this.statusController === controller) this.statusController = null;
++      if (this.closed) return;
++      failures = active === null ? failures + 1 : 0;
++      if (active === false || failures >= 3) {
++        this.close();
++        onInactive(active === false ? "ended" : "unavailable");
++      } else {
++        this.timer = setTimeout(() => void poll(), 5000);
++      }
++    };
++    this.timer = setTimeout(() => void poll(), 5000);
++  }
++
++  close() {
++    if (this.closed) return;
++    this.closed = true;
++    if (this.timer !== null) clearTimeout(this.timer);
++    this.statusController?.abort();
++    this.stream?.getTracks().forEach((track) => track.stop());
++    this.peer?.close();
++    if (this.sessionId) this.stop(this.sessionId);
++  }
++}
++
++export function liveTranscriptEvent(data: unknown): { text: string; replace: boolean } | null {
++  if (typeof data !== "object" || data === null) return null;
++  const event = data as {
++    type?: unknown;
++    delta?: unknown;
++    transcript?: unknown;
++    item?: unknown;
++    turn?: unknown;
++  };
++  if (
++    (event.type === "response.audio_transcript.delta" ||
++      event.type === "response.output_audio_transcript.delta") &&
++    typeof event.delta === "string"
++  )
++    return { text: event.delta, replace: false };
++  if (
++    event.type === "conversation.item.input_audio_transcription.completed" &&
++    typeof event.transcript === "string"
++  )
++    return { text: `\n${event.transcript}\n`, replace: false };
++  if (
++    (event.type === "input_transcript.added" || event.type === "output_transcript.added") &&
++    typeof event.item === "object" &&
++    event.item !== null &&
++    "text" in event.item &&
++    typeof event.item.text === "string"
++  )
++    return { text: `\n${event.item.text}\n`, replace: false };
++  if (
++    event.type === "turn.done" &&
++    typeof event.turn === "object" &&
++    event.turn !== null &&
++    "transcript" in event.turn &&
++    typeof event.turn.transcript === "string"
++  )
++    return { text: event.turn.transcript, replace: true };
++  return null;
++}
+diff --git a/apps/web/src/state/live.ts b/apps/web/src/state/live.ts
+new file mode 100644
+index 0000000000..902b5e1047
+--- /dev/null
++++ b/apps/web/src/state/live.ts
+@@ -0,0 +1,17 @@
++import { WS_METHODS } from "@t3tools/contracts";
++import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
++import { connectionAtomRuntime } from "../connection/runtime";
++
++export const liveStart = createEnvironmentRpcCommand(connectionAtomRuntime, {
++  label: "environment-data:live:start",
++  tag: WS_METHODS.liveStart,
++});
++export const liveStop = createEnvironmentRpcCommand(connectionAtomRuntime, {
++  label: "environment-data:live:stop",
++  tag: WS_METHODS.liveStop,
++});
++
++export const liveStatus = createEnvironmentRpcCommand(connectionAtomRuntime, {
++  label: "environment-data:live:status",
++  tag: WS_METHODS.liveStatus,
++});

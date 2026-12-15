@@ -44,7 +44,7 @@ If a patch conflicts, the submodule stays on its prior revision. Fix the affecte
 
 `RELAY_UNLIMITED_TUNNELS=true` skips the default T3 Connect cap. An explicit per-account database override still takes precedence. The relay returns `maxTunnelsOverride: -1` for unlimited accounts, so the web app hides the capacity meter. Cloudflare service quotas still apply.
 
-The build archives the clean submodule and applies [relay infrastructure](patches/relay.patch), [unlimited tunnels](patches/unlimited.patch), [Clerk migration](patches/clerk-migration.patch) and [PWA title bar](patches/pwa-titlebar.patch) in that order. [self-host](self-host) supplies the Alchemy entry point and identity adapter. The stack keeps the existing Hyperdrive and Alchemy resource names, places the Worker in `aws:ap-south-1` and requires neither PlanetScale nor Axiom. Workers Logs are disabled. The mobile telemetry route returns 204 without forwarding or storing submissions. Public OAuth information pages are under [site](site).
+The build archives the clean submodule and applies [relay infrastructure](patches/relay.patch), [unlimited tunnels](patches/unlimited.patch), [Clerk migration](patches/clerk-migration.patch), [PWA title bar](patches/pwa-titlebar.patch), [Live server](patches/live-voice-server.patch) and [Live web](patches/live-voice-web.patch) in that order. [self-host](self-host) supplies the Alchemy entry point and identity adapter. The stack keeps the existing Hyperdrive and Alchemy resource names, places the Worker in `aws:ap-south-1` and requires neither PlanetScale nor Axiom. Workers Logs are disabled. The mobile telemetry route returns 204 without forwarding or storing submissions. Public OAuth information pages are under [site](site).
 
 ## Set up a new host
 
@@ -97,3 +97,11 @@ docker compose up -d --no-deps --no-build web
 ```
 
 For a relay rollback, review database compatibility, select the previous pin and deploy the compatible Worker. Check `scripts/deploy-relay --dry-run --no-input` after preparing that pin. A web rollback leaves the Worker and database unchanged. Restore a database dump in isolation first, account for newer writes and follow [upstream account deletion recovery](t3code/docs/operations/02_connect-setup.md#account-deletion-webhook) before replacing live data.
+
+## Live voice on a linked machine
+
+The web client and the linked T3 server both need the Live patches. On the linked machine, run `scripts/prepare-upstream` from this checkout, then in `.upstream` run `pnpm install --frozen-lockfile` and `pnpm --filter t3 run build:bundle`. Start `node apps/server/dist/bin.mjs` with the same connection arguments as the machine's existing T3 server. An unmodified upstream CLI lacks the Live RPCs.
+
+Set `RAWROUTE_BASE_URL` (HTTPS URL ending in `/v1`) and `RAWROUTE_API_KEY` in the linked server's private environment. Use a key in the intended RawRoute workspace with an enabled Codex OAuth account and no spend cap. Never put the key in Vite variables or the web image.
+
+Open a saved thread with the desired provider, choose the phone control and allow microphone access. WebRTC carries audio to OpenAI. Voice requests enter the current thread's queue and keep its normal permissions. Ending the call stops audio and feedback. Already submitted tasks stay in the thread. The live transcript is temporary. The browser needs HTTPS or localhost.
