@@ -709,11 +709,68 @@ index ab0bbce..b31f832 100644
 +    text: text ?? voiceReplyStatus.inChat,
 +  };
  });
+diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
+index 145c5d8..2eb0cfd 100644
+--- a/apps/web/src/components/ChatMarkdown.tsx
++++ b/apps/web/src/components/ChatMarkdown.tsx
+@@ -2388,8 +2388,8 @@ function ChatMarkdown({
+       ref={bindMarkdownRef}
+       className={cn(
+         "chat-markdown w-full min-w-0 [overflow-wrap:anywhere] [word-break:break-word]",
+-        !inline &&
+-          "text-sm leading-relaxed text-foreground/[calc(90%+var(--appearance-contrast-boost)/10)]",
++        !inline && CHAT_MESSAGE_TYPOGRAPHY,
++        !inline && "text-foreground/[calc(90%+var(--appearance-contrast-boost)/10)]",
+         className,
+       )}
+       data-streaming={
+@@ -2416,4 +2416,6 @@ function ChatMarkdown({
+   );
+ }
+ 
++export const CHAT_MESSAGE_TYPOGRAPHY = "text-sm leading-relaxed";
++
+ export default memo(ChatMarkdown);
 diff --git a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
-index 98fdbdc..932cf18 100644
+index 98fdbdc..9c67efa 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
 +++ b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
-@@ -2547,6 +2547,77 @@ it("renders streaming voice turns inline and replaces them with persisted messag
+@@ -2485,7 +2485,7 @@ it("renders streaming voice turns inline and replaces them with persisted messag
+   const timeline = (revision: number) => (
+     <MessagesTimeline
+       {...props}
+-      timelineEntries={[]}
++      timelineEntries={[message("Typed question", { role: "user" })]}
+       liveHistory={{
+         scope: { rpc, threadId, revision },
+         sessions: [header],
+@@ -2513,11 +2513,20 @@ it("renders streaming voice turns inline and replaces them with persisted messag
+     />
+   );
+   await using screen = await renderElement(timeline(0));
+-  await vi.waitFor(() => {
+-    expect(screen.container.querySelector("[data-user-message-bubble]")?.textContent).toContain(
+-      "Voice-only question",
+-    );
+-  });
++  await expect.element(screen.getByText("Typed question", { exact: true })).toBeVisible();
++  const spokenBubble = screen.container.querySelector(
++    '[data-timeline-row-kind="live-transcript"] [data-user-message-bubble]',
++  )!;
++  const typedText = screen.getByText("Typed question", { exact: true }).element();
++  expect(spokenBubble.textContent).toContain("Voice-only question");
++  const getTypography = (element: Element) => {
++    const { fontFamily, fontSize, lineHeight } = getComputedStyle(element);
++    return { fontFamily, fontSize, lineHeight };
++  };
++  expect(getTypography(spokenBubble)).toEqual(getTypography(typedText));
++  expect(getComputedStyle(spokenBubble).padding).toBe(
++    getComputedStyle(typedText.closest("[data-user-message-bubble]")!).padding,
++  );
+   await expect.element(screen.getByText("Voice-only", { exact: true })).toBeVisible();
+   expect(
+     [...screen.container.querySelectorAll('[data-timeline-row-kind="live-transcript"]')].map(
+@@ -2547,6 +2556,77 @@ it("renders streaming voice turns inline and replaces them with persisted messag
    expect(screen.getByText("Voice-only reply").elements()).toEqual([]);
  });
  
@@ -923,9 +980,18 @@ index 7f35dfe..312b20c 100644
        return (
          a.createdAt === (b as typeof a).createdAt && a.compacting === (b as typeof a).compacting
 diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
-index 5ea0c90..253e804 100644
+index 5ea0c90..ef8e1d9 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.tsx
 +++ b/apps/web/src/components/chat/MessagesTimeline.tsx
+@@ -7,7 +7,7 @@ import {
+   type ThreadLiveHistoryState,
+ } from "../../threadLive/ThreadLiveHistory";
+ import { insertLiveTranscriptRows } from "../../threadLive/liveHistoryRows";
+-import ChatMarkdown from "../ChatMarkdown";
++import ChatMarkdown, { CHAT_MESSAGE_TYPOGRAPHY } from "../ChatMarkdown";
+ import { T, useGT, useMessages, Var } from "gt-react";
+ import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
+ import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
 @@ -822,7 +822,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
            },
          };
@@ -936,7 +1002,19 @@ index 5ea0c90..253e804 100644
      const entries =
        row.kind === "work" ? row.groupedEntries : row.kind === "work-live" ? [row.entry] : [];
      for (const entry of entries) {
-@@ -1692,15 +1693,23 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1671,7 +1672,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
+                     <div className="flex justify-end">
+                       <div
+                         data-user-message-bubble=""
+-                        className="max-w-[80%] rounded-2xl bg-message px-3 py-2 text-message-foreground whitespace-pre-wrap break-words"
++                        className={cn(
++                          "min-w-0 max-w-[80%] rounded-2xl bg-message p-3 text-message-foreground whitespace-pre-wrap break-words",
++                          CHAT_MESSAGE_TYPOGRAPHY,
++                        )}
+                         dir="auto"
+                       >
+                         <MessageAuthorHeading>{gt({
+@@ -1692,15 +1696,23 @@ const ConversationTimeline = memo(function ConversationTimeline({
                      </>
                    )}
                  </div>
@@ -962,7 +1040,7 @@ index 5ea0c90..253e804 100644
                        </span>
                        {item.status ? (
                          <span className="text-xs">
-@@ -1713,13 +1722,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1713,13 +1725,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
                        aria-hidden
                      />
                    </summary>
