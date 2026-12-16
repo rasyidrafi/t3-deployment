@@ -1213,7 +1213,7 @@ index 95b80d3..f56af0f 100644
  
  export const layerRelayHttpApp = Layer.mergeAll(
 diff --git a/infra/relay/src/worker.ts b/infra/relay/src/worker.ts
-index 54bbf8a..0240b2d 100644
+index 54bbf8a..a60a3fb 100644
 --- a/infra/relay/src/worker.ts
 +++ b/infra/relay/src/worker.ts
 @@ -1,3 +1,4 @@
@@ -1281,7 +1281,7 @@ index 54bbf8a..0240b2d 100644
 +    const environmentAccess = Layer.effectContext(
 +      yield* isolateValue(
 +        Layer.build(
-+          RelayHttpApi.layerDpopClientAuth.pipe(
++          accounts.dpop.pipe(
 +            Layer.provideMerge(RelayRuntime.layerRelayEnvironmentAccess),
 +            Layer.provideMerge(layerDb),
 +            Layer.provideMerge(layerConfig),
