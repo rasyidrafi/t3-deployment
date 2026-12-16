@@ -1,71 +1,120 @@
+diff --git a/infra/relay/src/http/Api.ts b/infra/relay/src/http/Api.ts
+index 93e6f7f8ce..b57593dff2 100644
+--- a/infra/relay/src/http/Api.ts
++++ b/infra/relay/src/http/Api.ts
+@@ -138,7 +138,7 @@ const appendRelayTraceContextResponseHeader = Effect.gen(function* () {
+   );
+ }).pipe(Effect.ignore);
+ 
+-const relayCorsMiddleware = HttpMiddleware.cors({
++export const relayCorsMiddleware = HttpMiddleware.cors({
+   allowedMethods: ["GET", "POST", "DELETE", "OPTIONS"],
+   allowedHeaders: ["authorization", "b3", "traceparent", "content-type", "dpop"],
+   exposedHeaders: ["traceparent", "www-authenticate"],
+@@ -230,7 +230,7 @@ const annotateRelayEdgeLocation = Effect.gen(function* () {
+ });
+ 
+ // The method-named server span is created below; this wrapper must not add another span.
+-const traceRelayHttpRequest = Effect.fnUntraced(function* <E, R>(
++export const traceRelayHttpRequest = Effect.fnUntraced(function* <E, R>(
+   httpEffect: Effect.Effect<
+     HttpServerResponse.HttpServerResponse,
+     E,
+@@ -283,6 +283,10 @@ const layerWebhookHeaderRedaction = Layer.effect(
+   ]),
+ );
+ 
++export const layerRelayRedaction = layerWebhookHeaderRedaction.pipe(
++  Layer.provide(HttpObservability.layer),
++);
++
+ export const traceRelayHttpRequestWith = <E, R, LayerError, LayerRequirements>(
+   httpEffect: Effect.Effect<
+     HttpServerResponse.HttpServerResponse,
+@@ -292,12 +296,7 @@ export const traceRelayHttpRequestWith = <E, R, LayerError, LayerRequirements>(
+   tracerLayer: Layer.Layer<never, LayerError, LayerRequirements>,
+ ) =>
+   traceRelayHttpRequest(httpEffect).pipe(
+-    Effect.provide(
+-      Layer.merge(
+-        tracerLayer,
+-        layerWebhookHeaderRedaction.pipe(Layer.provide(HttpObservability.layer)),
+-      ),
+-    ),
++    Effect.provide(Layer.merge(tracerLayer, layerRelayRedaction)),
+   );
+ 
+ export const withoutCapturedParentSpan = <A, E, R>(
+@@ -318,6 +317,7 @@ export const layerClientAuth = Layer.effect(
+     return {
+       clientBearer: Effect.fn("relay.auth.client.bearer")(function* (httpEffect, { credential }) {
+         const token = readHttpAuthorizationCredential(credential);
++        if (!token) return yield* relayAuthInvalidError("invalid_bearer");
+         const verified = yield* verifyRelayClientBearerToken(config, identityProvider, token).pipe(
+           Effect.tapError((error) =>
+             Effect.annotateCurrentSpan(
+diff --git a/infra/relay/src/worker.ts b/infra/relay/src/worker.ts
+index 6bf1c54db1..88af78d097 100644
 --- a/infra/relay/src/worker.ts
 +++ b/infra/relay/src/worker.ts
-@@ -1,4 +1,3 @@
+@@ -1,6 +1,5 @@
  import * as Alchemy from "alchemy";
+ import * as RemovalPolicy from "alchemy/RemovalPolicy";
 -import * as Axiom from "@alchemy.run/axiom";
  import * as Cloudflare from "@alchemy.run/cloudflare";
  import * as Drizzle from "@alchemy.run/drizzle/Postgres";
-@@ -16,25 +15,20 @@
- import * as Unify from "effect/Unify";
- import * as Etag from "effect/http/Etag";
-+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ import * as Config from "effect/Config";
+@@ -10,7 +9,16 @@ import * as Layer from "effect/Layer";
+ import * as Option from "effect/Option";
+ import * as Redacted from "effect/Redacted";
  import * as HttpMiddleware from "effect/http/HttpMiddleware";
- import * as HttpPlatform from "effect/http/HttpPlatform";
- import * as HttpRouter from "effect/http/HttpRouter";
- import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
--import * as HttpApiScalar from "effect/http-api/HttpApiScalar";
++import * as Etag from "effect/http/Etag";
 +import * as HttpApi from "effect/http-api/HttpApi";
 +import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
++import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
++import * as HttpRouter from "effect/http/HttpRouter";
++import * as HttpServerResponse from "effect/http/HttpServerResponse";
  
- import { RelayApi } from "@t3tools/contracts/relay";
- 
--import {
--  RELAY_HTTP_ROUTER_CONFIG,
--  traceRelayHttpRequestWith,
--  withoutCapturedParentSpan,
--} from "./http/Api.ts";
-+import { dispatchRelay, healthRoutes, isolateHandler, isolateValue } from "./isolateRouter.ts";
-+import { RELAY_HTTP_ROUTER_CONFIG, withoutCapturedParentSpan } from "./http/Api.ts";
- import * as CloudMintSigner from "./auth/CloudMintSigner.ts";
- import * as RelayHttpApi from "./http/Api.ts";
- import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
++import { RelayApi } from "@t3tools/contracts/relay";
++
++import * as AccountDeletion from "./accounts/AccountDeletion.ts";
+ import * as AccountEmails from "./accounts/AccountEmails.ts";
+ import * as AgentActivityPublisher from "./agentActivity/AgentActivityPublisher.ts";
+ import * as ApnsDeliveries from "./agentActivity/ApnsDeliveries.ts";
+@@ -20,21 +28,15 @@ import * as FcmDeliveryQueueSender from "./agentActivity/FcmDeliveryQueueSender.
+ import * as IdentityProvider from "./auth/IdentityProvider.ts";
+ import * as CloudflareApiPause from "./environments/CloudflareApiPause.ts";
+ import * as RelayConfiguration from "./Config.ts";
+-import * as DatabaseHealth from "./databaseHealth.ts";
+ import * as RelayDb from "./db.ts";
 -import {
 -  MANAGED_ENDPOINT_ZONE_OWNER_STAGE,
 -  RELAY_WORKER_OBSERVABILITY,
 -} from "./deploymentConfig.ts";
--import { RelayObservability } from "./observability.ts";
 +import { MANAGED_ENDPOINT_ZONE_OWNER_STAGE } from "./deploymentConfig.ts";
- import * as Observability from "./observability.ts";
- import * as DeliveryAttempts from "./agentActivity/DeliveryAttempts.ts";
-@@ -78,5 +72,4 @@
- import * as HookForwarder from "./hooks/HookForwarder.ts";
+ import * as HostRequests from "./environments/HostRequests.ts";
+ import * as ManagedEndpointProvider from "./environments/ManagedEndpointProvider.ts";
  import * as ManagedTunnelBinding from "./environments/ManagedTunnelBinding.ts";
--import * as DatabaseHealth from "./databaseHealth.ts";
- import * as AccountDeletion from "./accounts/AccountDeletion.ts";
- import * as AccountEmails from "./accounts/AccountEmails.ts";
-@@ -84,5 +77,4 @@
+ import * as HookForwarder from "./hooks/HookForwarder.ts";
  import * as HookInbox from "./hooks/HookInbox.ts";
  import * as HookInboxObject from "./hooks/HookInboxObject.ts";
 -import * as MobileTelemetry from "./mobileTelemetry/MobileTelemetry.ts";
+ import * as Observability from "./observability.ts";
+-import { RelayObservability } from "./observability.ts";
+ import {
+   RelayApnsDeliveryDeadLetterQueue,
+   RelayApnsDeliveryQueue,
+@@ -42,6 +44,8 @@ import {
+   RelayFcmDeliveryQueue,
+ } from "./queues.ts";
+ import * as RelayRuntime from "./runtime.ts";
++import * as RelayHttpApi from "./http/Api.ts";
++import { dispatchRelay, healthRoutes, isolateHandler, isolateValue } from "./isolateRouter.ts";
+ import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
  
- const layerWebcrypto = Layer.mergeAll(
-@@ -106,15 +98,4 @@
- });
- 
--const layerRelayApi = Layer.mergeAll(
--  RelayHttpApi.layerHealthApi,
--  RelayHttpApi.layerMetadataApi,
--  RelayHttpApi.layerMobileApi,
--  RelayHttpApi.layerClientApi,
--  RelayHttpApi.layerTokenApi,
--  RelayHttpApi.layerDpopClientApi,
--  RelayHttpApi.layerServerApi,
--  RelayHttpApi.layerHostEnrollmentApi,
--);
--
- const CloudMintKeyPair = Alchemy.KeyPair("CloudMintKeyPair");
- const ApnsDeliveryJobSigningSecret = Alchemy.makeRandom("ApnsDeliveryJobSigningSecret", {
-@@ -128,14 +109,18 @@
+ // Replacing the pair invalidates every token it has signed, so prod refuses to plan it.
+@@ -58,16 +62,20 @@ export const layer = Api.make(
+   RelayDeploymentConfig.pipe(
      Effect.map(({ relayPublicDomain }) => ({
        main: import.meta.filename,
 +      // Only the generated docs and OpenAPI spec are static. All misses reach fetch.
@@ -89,21 +138,30 @@
 +      observability: { enabled: false },
      })),
      Effect.orDie,
-@@ -151,5 +136,4 @@
+   ),
+@@ -81,8 +89,6 @@ export const layer = Api.make(
+     const relayApiZone = yield* RelayApiZone;
      const managedEndpointZone = yield* ManagedEndpointZone;
      const randomApnsDeliveryJobSigningSecret = yield* ApnsDeliveryJobSigningSecret;
 -    const observability = yield* RelayObservability;
+-    const versionMetadata = yield* Cloudflare.Workers.VersionMetadata();
  
      const apnsEnabled = yield* Config.Boolean("APNS_ENABLED").pipe(Config.withDefault(true));
-@@ -194,5 +178,6 @@
+     const apnsCredentials = apnsEnabled
+@@ -125,7 +131,10 @@ export const layer = Api.make(
+ 
      const cloudMintPrivateKey = yield* cloudMintKeyPair.privateKey;
      const cloudMintPublicKey = yield* cloudMintKeyPair.publicKey;
 -    const relayHyperdrive = yield* RelayDb.RelayHyperdrive;
 +    const hyperdriveId = yield* Config.NonEmptyString("RELAY_HYPERDRIVE_ID");
-+    const relayHyperdrive = Cloudflare.Hyperdrive.lookup("RelayHyperdrive", { hyperdriveId });
++    const relayHyperdrive = Cloudflare.Hyperdrive.Connection.lookup({
++      hyperdriveId,
++    });
      const hyperdrive = yield* Cloudflare.Hyperdrive.Connect(relayHyperdrive);
      // Named statements collide behind Hyperdrive transaction pooling (Effect-TS/effect#8320); use unnamed statements.
-@@ -202,21 +187,4 @@
+     const db = yield* Drizzle.Postgres(hyperdrive.connectionString, {
+@@ -133,23 +142,6 @@ export const layer = Api.make(
+     });
  
      const managedEndpointTunnelBinding = yield* ManagedTunnelBinding.ManagedTunnel();
 -    const analyticsAccountId = yield* observability.analyticsToken.accountId;
@@ -125,7 +183,9 @@
 -    );
      // Keep Worker custom-domain reconciliation ordered after API zone provisioning.
      yield* yield* relayApiZone.zoneId;
-@@ -245,11 +213,4 @@
+     const managedEndpointDnsBinding = yield* Cloudflare.DNS.ReadWriteDns(managedEndpointZone);
+@@ -176,13 +168,6 @@ export const layer = Api.make(
+       },
      });
      const hookInboxes = yield* HookInboxObject.HookInboxObject;
 -    const mobileTelemetryRateLimit = yield* Cloudflare.RateLimit("MOBILE_TELEMETRY_RATE_LIMIT", {
@@ -137,7 +197,9 @@
 -    });
      const hostRequestCreateRateLimit = yield* Cloudflare.RateLimit(
        "HOST_REQUEST_CREATE_RATE_LIMIT",
-@@ -272,13 +233,4 @@
+       {
+@@ -203,15 +188,6 @@ export const layer = Api.make(
+         },
        },
      );
 -    const mobileSourceMaps = yield* Cloudflare.R2.ReadBucket(observability.mobileSourceMaps);
@@ -151,7 +213,9 @@
 -
      const alchemyRuntimeContext: Alchemy.BaseRuntimeContext = yield* Cloudflare.Worker;
  
-@@ -478,72 +430,17 @@
+     // Every stage sends from the production subdomain; only production owns it.
+@@ -379,68 +355,19 @@ export const layer = Api.make(
+       },
      );
  
 -    // `fetch` rebuilds its layers per request; the source map cache must outlive one.
@@ -205,36 +269,36 @@
 -      ),
 -    );
 -
--    const layerApp = Layer.mergeAll(
--      layerRelayApi.pipe(
--        Layer.provide(layerHostRequestRateLimiter),
--        Layer.provide(layerAgentActivityPublishRateLimiter),
+-    const layerApp = RelayRuntime.layerRelayHttpApp.pipe(
+-      Layer.provide(
+-        Layer.mergeAll(
+-          layerHostRequestRateLimiter,
+-          layerAgentActivityPublishRateLimiter,
+-          layerHookRateLimiter,
+-          layerMobileTelemetry,
+-        ),
 -      ),
--      HookForwarder.layerApi.pipe(
--        Layer.provide(HookForwarder.layer),
--        Layer.provide(layerHookRateLimiter),
--      ),
--      MobileTelemetry.layerApi.pipe(Layer.provide(layerMobileTelemetry)),
--      AccountDeletion.layerApi,
+-      Layer.provide(layerRuntime),
 +    // A single lazy dependency graph backs the protected HTTP groups. Queue
 +    // and cron events continue to build their own event-scoped runtime.
 +    const services = Layer.mergeAll(
 +      layerHostRequestRateLimiter,
 +      layerAgentActivityPublishRateLimiter,
 +      layerHookRateLimiter,
-     ).pipe(
-       Layer.provideMerge(RelayHttpApi.layerClientAuth),
-       Layer.provideMerge(RelayHttpApi.layerDpopClientAuth),
-       Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
--      Layer.provide(layerRuntime),
++    ).pipe(
++      Layer.provideMerge(RelayHttpApi.layerClientAuth),
++      Layer.provideMerge(RelayHttpApi.layerDpopClientAuth),
++      Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
 +      Layer.provideMerge(layerRuntime),
      );
 +    const shared = Layer.effectContext(yield* isolateValue(Layer.build(services)));
  
      yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
-@@ -637,24 +534,4 @@
-             ),
-           ),
+       apnsDeliveryQueue,
+@@ -476,26 +403,6 @@ export const layer = Api.make(
+           RelayRuntime.runRelayCronPrune,
+           RelayRuntime.runRelayCronAccountDeletions,
+           RelayRuntime.runRelayCronTunnelReaper,
 -          Effect.gen(function* () {
 -            const planetscale =
 -              Option.isSome(planetscaleMetricsTokenId) && Option.isSome(planetscaleMetricsToken)
@@ -255,54 +319,52 @@
 -              }),
 -            });
 -          }).pipe(Effect.provideService(Alchemy.RuntimeContext, alchemyRuntimeContext)),
-           AgentActivityPublisher.AgentActivityPublisher.pipe(
-             Effect.flatMap((publisher) => publisher.endIdleLiveActivities),
-@@ -674,24 +551,61 @@
+           RelayRuntime.runRelayCronIdleLiveActivities,
+         ],
+         { concurrency: 5, discard: true },
+@@ -506,18 +413,78 @@ export const layer = Api.make(
+       ),
      );
  
--    const fetch = Layer.merge(
--      Layer.mergeAll(
--        HttpApiBuilder.layer(RelayApi, { openapiPath: "/openapi.json" }).pipe(
--          Layer.provide(layerApp),
+-    // Tags every request span with the deployed version, so errors split cleanly across deploys.
+-    const fetch = RelayRuntime.makeRelayHttpEffect(layerApp).pipe(
+-      Effect.map((handle) =>
+-        Effect.flatMap(versionMetadata, ({ id, tag }) =>
+-          handle.pipe(
+-            Effect.annotateSpans({
+-              "cloudflare.script_version.id": id,
+-              "cloudflare.script_version.tag": tag,
+-            }),
 +    // Compile each router once on demand. The Drizzle binding is a lazy proxy:
 +    // Alchemy resolves the actual pool against the scope of each query's event.
 +    const router = <R>(routes: Layer.Layer<never, never, R>) =>
 +      Layer.merge(
 +        routes.pipe(
-+          Layer.provide([Etag.layerWeak, layerHttpPlatformNotSupported, RelayHttpApi.layerCors]),
-         ),
--        HttpApiScalar.layer(RelayApi, { path: "/docs" }),
--        RelayHttpApi.layerDocsRedirectRoute,
++          Layer.provide([
++            Etag.layerWeak,
++            RelayRuntime.layerHttpPlatformNotSupported,
++            RelayHttpApi.layerCors,
++          ]),
++        ),
 +        RelayHttpApi.layerNotFoundRoute,
-       ).pipe(
--        Layer.provide([Etag.layerWeak, layerHttpPlatformNotSupported, RelayHttpApi.layerCors]),
--      ),
--      RelayHttpApi.layerNotFoundRoute,
--    ).pipe(
--      HttpRouter.toHttpEffect,
--      Effect.provideService(HttpRouter.RouterConfig, RELAY_HTTP_ROUTER_CONFIG),
--      withoutCapturedParentSpan,
--      Effect.map((httpEffect) =>
--        traceRelayHttpRequestWith(httpEffect, Layer.empty).pipe(
--          Observability.withSchemaErrorSpanAttributes,
--        ),
--      ),
++      ).pipe(
 +        HttpRouter.toHttpEffect,
-+        Effect.provideService(HttpRouter.RouterConfig, RELAY_HTTP_ROUTER_CONFIG),
-+        withoutCapturedParentSpan,
++        Effect.provideService(HttpRouter.RouterConfig, RelayHttpApi.RELAY_HTTP_ROUTER_CONFIG),
++        RelayHttpApi.withoutCapturedParentSpan,
 +        isolateHandler,
 +      );
 +
 +    const groupRouter = <G extends HttpApiGroup.Constraint, R>(
 +      group: G,
 +      handlers: Layer.Layer<HttpApiGroup.ToService<"RelayApi", NoInfer<G>>, never, R>,
-+    ) => router(
-+      HttpApiBuilder.layer(HttpApi.make("RelayApi").add(group)).pipe(
-+        Layer.provide(handlers),
-+        HttpRouter.provideRequest(shared),
-+        Layer.provide(shared),
-+      ),
-+    );
++    ) =>
++      router(
++        HttpApiBuilder.layer(HttpApi.make("RelayApi").add(group)).pipe(
++          Layer.provide(handlers),
++          HttpRouter.provideRequest(shared),
++          Layer.provide(shared),
++        ),
++      );
 +    const groups = RelayApi.groups;
 +    const routes = {
 +      health: yield* router(healthRoutes.pipe(Layer.provide(Layer.succeed(RelayDb.RelayDb, db)))),
@@ -314,18 +376,28 @@
 +      ),
 +      mobileTelemetry: yield* router(
 +        HttpApiBuilder.layer(HttpApi.make("RelayApi").add(groups.mobileTelemetry)).pipe(
-+          Layer.provide(HttpApiBuilder.group(RelayApi, "mobileTelemetry", (handlers) =>
-+            handlers.handleRaw("ingest", () => Effect.succeed(HttpServerResponse.empty({ status: 204 }))),
-+          )),
-+        ),
-+      ),
++          Layer.provide(
++            HttpApiBuilder.group(RelayApi, "mobileTelemetry", (handlers) =>
++              handlers.handleRaw("ingest", () =>
++                Effect.succeed(HttpServerResponse.empty({ status: 204 })),
++              ),
++            ),
+           ),
+         ),
+       ),
 +      mobile: yield* groupRouter(groups.mobile, RelayHttpApi.layerMobileApi),
 +      client: yield* groupRouter(groups.client, RelayHttpApi.layerClientApi),
 +      token: yield* groupRouter(groups.token, RelayHttpApi.layerTokenApi),
 +      dpopClient: yield* groupRouter(groups.dpopClient, RelayHttpApi.layerDpopClientApi),
 +      server: yield* groupRouter(groups.server, RelayHttpApi.layerServerApi),
-+      hostEnrollment: yield* groupRouter(groups.hostEnrollment, RelayHttpApi.layerHostEnrollmentApi),
-+      hooks: yield* groupRouter(groups.hooks, HookForwarder.layerApi.pipe(Layer.provide(HookForwarder.layer))),
++      hostEnrollment: yield* groupRouter(
++        groups.hostEnrollment,
++        RelayHttpApi.layerHostEnrollmentApi,
++      ),
++      hooks: yield* groupRouter(
++        groups.hooks,
++        HookForwarder.layerApi.pipe(Layer.provide(HookForwarder.layer)),
++      ),
 +      accountWebhooks: yield* groupRouter(groups.accountWebhooks, AccountDeletion.layerApi),
 +    };
 +    // The redaction layer only computes static name lists. Spans and deadlines remain per request.
@@ -337,13 +409,17 @@
 +      Effect.withTracerTiming(false),
      );
  
-@@ -707,5 +621,4 @@
+     return { fetch };
+@@ -531,25 +498,12 @@ export const layer = Api.make(
+         Layer.provideMerge(ManagedTunnelBinding.ManagedTunnelBinding),
          Layer.provideMerge(Cloudflare.DNS.ReadWriteDnsHttp),
          Layer.provideMerge(Cloudflare.Workers.RateLimitBinding),
+-        Layer.provideMerge(Cloudflare.Workers.VersionMetadataBinding),
 -        Layer.provideMerge(Cloudflare.R2.ReadBucketBinding),
          Layer.provideMerge(Cloudflare.Email.SendBinding),
          Layer.provideMerge(HookInboxObject.layer),
-@@ -714,15 +627,4 @@
+         // Disable the duplicate runtime span; ours applies route/header/token redaction and rejects sender traceparent.
+         Layer.provideMerge(
            Alchemy.Telemetry.layer(Layer.succeed(HttpMiddleware.TracerDisabledWhen)(() => true)),
          ),
 -        Layer.provideMerge(
@@ -359,46 +435,4 @@
 -        ),
        ),
      ),
---- a/infra/relay/src/http/Api.ts
-+++ b/infra/relay/src/http/Api.ts
-@@ -139,5 +139,5 @@
- }).pipe(Effect.ignore);
- 
--const relayCorsMiddleware = HttpMiddleware.cors({
-+export const relayCorsMiddleware = HttpMiddleware.cors({
-   allowedMethods: ["GET", "POST", "DELETE", "OPTIONS"],
-   allowedHeaders: ["authorization", "b3", "traceparent", "content-type", "dpop"],
-@@ -231,5 +231,5 @@
- 
- // The method-named server span is created below; this wrapper must not add another span.
--const traceRelayHttpRequest = Effect.fnUntraced(function* <E, R>(
-+export const traceRelayHttpRequest = Effect.fnUntraced(function* <E, R>(
-   httpEffect: Effect.Effect<
-     HttpServerResponse.HttpServerResponse,
-@@ -284,4 +284,8 @@
- );
- 
-+export const layerRelayRedaction = layerWebhookHeaderRedaction.pipe(
-+  Layer.provide(HttpObservability.layer),
-+);
-+
- export const traceRelayHttpRequestWith = <E, R, LayerError, LayerRequirements>(
-   httpEffect: Effect.Effect<
-@@ -293,10 +297,5 @@
- ) =>
-   traceRelayHttpRequest(httpEffect).pipe(
--    Effect.provide(
--      Layer.merge(
--        tracerLayer,
--        layerWebhookHeaderRedaction.pipe(Layer.provide(HttpObservability.layer)),
--      ),
--    ),
-+    Effect.provide(Layer.merge(tracerLayer, layerRelayRedaction)),
-   );
- 
-@@ -318,4 +317,5 @@
-       clientBearer: Effect.fn("relay.auth.client.bearer")(function* (httpEffect, { credential }) {
-         const token = readHttpAuthorizationCredential(credential);
-+        if (!token) return yield* relayAuthInvalidError("invalid_bearer");
-         const verified = yield* verifyRelayClientBearerToken(config, token).pipe(
-           Effect.tapError((error) =>
+   ),

@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import * as Deletion from "./accounts/AccountDeletion.ts";
+import * as Identity from "./auth/IdentityProvider.ts";
 import * as Hosts from "./environments/HostRequests.ts";
 import * as Api from "./http/Api.ts";
 import * as Chat from "./t3chat/T3ChatAccounts.ts";
@@ -81,7 +82,7 @@ export function accountIds(pairs: string) {
   return {
     bearer: bearer.pipe(Layer.provide(Api.layerClientAuth)),
     dpop: dpop.pipe(Layer.provide(Api.layerDpopClientAuth)),
-    directory: directory.pipe(Layer.provide(Hosts.layerClerkAccountAddresses)),
+    directory: directory.pipe(Layer.provide(Hosts.layerAccountAddresses)),
     chat: chat.pipe(Layer.provide(Chat.layer)),
     deletion: Deletion.layerApi.pipe(
       Layer.updateService(Deletion.AccountDeletion, (accounts) => ({
@@ -89,6 +90,16 @@ export function accountIds(pairs: string) {
         request: (input) => accounts.request({ ...input, userId: relayId(input.userId) }),
       })),
     ),
+    identity: Layer.effect(
+      Identity.IdentityProvider,
+      Effect.map(Identity.IdentityProvider, (provider) =>
+        Identity.IdentityProvider.of({
+          verifySessionToken: provider.verifySessionToken,
+          verifyOAuthToken: provider.verifyOAuthToken,
+          getUserEmails: (userId) => provider.getUserEmails(clerkId(userId)),
+        }),
+      ),
+    ).pipe(Layer.provide(Identity.layerClerk)),
     relayId,
     clerkId,
     translate,

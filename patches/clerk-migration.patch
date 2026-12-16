@@ -1,13 +1,83 @@
+diff --git a/infra/relay/src/t3chat/T3ChatAccounts.ts b/infra/relay/src/t3chat/T3ChatAccounts.ts
+index f7ea82c9d0..e580d4d493 100644
+--- a/infra/relay/src/t3chat/T3ChatAccounts.ts
++++ b/infra/relay/src/t3chat/T3ChatAccounts.ts
+@@ -1,5 +1,6 @@
+ import { hmac } from "@noble/hashes/hmac";
+ import { sha256 } from "@noble/hashes/sha2";
++import * as Config from "effect/Config";
+ import * as Context from "effect/Context";
+ import * as DateTime from "effect/DateTime";
+ import * as Effect from "effect/Effect";
+@@ -89,6 +90,16 @@ export const signLinkToken = (
+ export const make = Effect.gen(function* () {
+   const config = yield* RelayConfiguration.RelayConfiguration;
+   const identityProvider = yield* IdentityProvider.IdentityProvider;
++  const clerkIds = yield* Config.String("RELAY_CLERK_ACCOUNT_IDS").pipe(
++    Config.withDefault(""),
++    Effect.orElseSucceed(() => ""),
++  );
++  const toClerk = new Map<string, string>();
++  for (const pair of clerkIds ? clerkIds.split(",") : []) {
++    const [live, original] = pair.split(":");
++    if (live && original) toClerk.set(original, live);
++  }
++  const clerkUserId = (userId: string) => toClerk.get(userId) ?? userId;
+   const client = yield* HttpClient.HttpClient;
+   const settings = config.t3Chat;
+ 
+@@ -143,10 +154,10 @@ export const make = Effect.gen(function* () {
+     available: settings !== undefined,
+     createLinkUrl: Effect.fn("relay.t3chat.create_link_url")(function* (input) {
+       const { baseUrl, linkSecret } = yield* requireSettings;
+-      const email = yield* lookupClerkPrimaryEmail(input.userId);
++      const email = yield* lookupClerkPrimaryEmail(clerkUserId(input.userId));
+       const now = yield* DateTime.now;
+       const token = signLinkToken(Redacted.value(linkSecret), {
+-        sub: input.userId,
++        sub: clerkUserId(input.userId),
+         email,
+         exp: Math.floor(now.epochMilliseconds / 1_000) + LINK_TOKEN_TTL_SECONDS,
+       });
+@@ -155,14 +166,14 @@ export const make = Effect.gen(function* () {
+       return url.toString();
+     }),
+     getLink: Effect.fn("relay.t3chat.get_link")(function* (input) {
+-      const body = yield* post("get-link", "/api/t3code/link", input.userId);
++      const body = yield* post("get-link", "/api/t3code/link", clerkUserId(input.userId));
+       const decoded = yield* decodeLinkResponse(body).pipe(
+         Effect.mapError((cause) => new T3ChatRequestFailed({ operation: "get-link", cause })),
+       );
+       return decoded.link;
+     }),
+     unlink: Effect.fn("relay.t3chat.unlink")(function* (input) {
+-      yield* post("unlink", "/api/t3code/unlink", input.userId);
++      yield* post("unlink", "/api/t3code/unlink", clerkUserId(input.userId));
+     }),
+   });
+ });
+diff --git a/infra/relay/src/worker.ts b/infra/relay/src/worker.ts
+index 88af78d097..54bbf8a723 100644
 --- a/infra/relay/src/worker.ts
 +++ b/infra/relay/src/worker.ts
-@@ -68,5 +68,5 @@
- import * as ManagedEndpointReaper from "./environments/ManagedEndpointReaper.ts";
- import * as ManagedTunnelLimits from "./environments/ManagedTunnelLimits.ts";
--import * as T3ChatAccounts from "./t3chat/T3ChatAccounts.ts";
+@@ -18,7 +18,6 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ 
+ import { RelayApi } from "@t3tools/contracts/relay";
+ 
+-import * as AccountDeletion from "./accounts/AccountDeletion.ts";
+ import * as AccountEmails from "./accounts/AccountEmails.ts";
+ import * as AgentActivityPublisher from "./agentActivity/AgentActivityPublisher.ts";
+ import * as ApnsDeliveries from "./agentActivity/ApnsDeliveries.ts";
+@@ -45,6 +44,7 @@ import {
+ } from "./queues.ts";
+ import * as RelayRuntime from "./runtime.ts";
+ import * as RelayHttpApi from "./http/Api.ts";
 +import { accountIds } from "./accountIds.ts";
- import * as MobileRegistrations from "./agentActivity/MobileRegistrations.ts";
- import * as HookForwarder from "./hooks/HookForwarder.ts";
-@@ -163,4 +163,7 @@
+ import { dispatchRelay, healthRoutes, isolateHandler, isolateValue } from "./isolateRouter.ts";
+ import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
+ 
+@@ -113,6 +113,9 @@ export const layer = Api.make(
+     const clerkSecretKey = yield* Config.Redacted("CLERK_SECRET_KEY");
      const clerkPublishableKey = yield* Config.String("CLERK_PUBLISHABLE_KEY");
      const clerkJwtAudience = yield* Config.String("CLERK_JWT_AUDIENCE");
 +    const accounts = accountIds(
@@ -15,21 +85,18 @@
 +    );
      const clerkWebhookSigningSecret = Option.getOrUndefined(
        Option.filter(
-@@ -317,5 +320,5 @@
-           Layer.provideMerge(EnvironmentLinker.layer),
-           Layer.provideMerge(
--            Layer.mergeAll(HostRequests.layerStore, HostRequests.layerClerkAccountAddresses),
-+            Layer.mergeAll(HostRequests.layerStore, accounts.directory),
-           ),
-         ),
-@@ -384,5 +387,5 @@
+         yield* Config.option(Config.Redacted("CLERK_WEBHOOK_SIGNING_SECRET")),
+@@ -313,7 +316,7 @@ export const layer = Api.make(
+           layerFcmQueueSender,
          ),
        ),
--      Layer.provideMerge(Layer.mergeAll(LiveActivities.layer, T3ChatAccounts.layer)),
-+      Layer.provideMerge(Layer.mergeAll(LiveActivities.layer, accounts.chat)),
-       Layer.provideMerge(DeliveryAttempts.layer),
-       Layer.provideMerge(RelayTokens.layer.pipe(Layer.provideMerge(CloudMintSigner.layer))),
-@@ -440,6 +443,6 @@
+-      Layer.provideMerge(IdentityProvider.layerClerk),
++      Layer.provideMerge(accounts.identity),
+       Layer.provideMerge(layerDb),
+       Layer.provideMerge(layerConfig),
+     );
+@@ -362,8 +365,8 @@ export const layer = Api.make(
+       layerAgentActivityPublishRateLimiter,
        layerHookRateLimiter,
      ).pipe(
 -      Layer.provideMerge(RelayHttpApi.layerClientAuth),
@@ -38,10 +105,13 @@
 +      Layer.provideMerge(accounts.dpop),
        Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
        Layer.provideMerge(layerRuntime),
-@@ -602,5 +605,5 @@
-       hostEnrollment: yield* groupRouter(groups.hostEnrollment, RelayHttpApi.layerHostEnrollmentApi),
-       hooks: yield* groupRouter(groups.hooks, HookForwarder.layerApi.pipe(Layer.provide(HookForwarder.layer))),
+     );
+@@ -476,7 +479,7 @@ export const layer = Api.make(
+         groups.hooks,
+         HookForwarder.layerApi.pipe(Layer.provide(HookForwarder.layer)),
+       ),
 -      accountWebhooks: yield* groupRouter(groups.accountWebhooks, AccountDeletion.layerApi),
 +      accountWebhooks: yield* groupRouter(groups.accountWebhooks, accounts.deletion),
      };
      // The redaction layer only computes static name lists. Spans and deadlines remain per request.
+     const redaction = yield* Effect.scoped(Layer.build(RelayHttpApi.layerRelayRedaction));
