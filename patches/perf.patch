@@ -1325,10 +1325,10 @@ index b57593d..75aae57 100644
  });
 diff --git a/infra/relay/src/http/fastLane.test.ts b/infra/relay/src/http/fastLane.test.ts
 new file mode 100644
-index 0000000..bcd6ac3
+index 0000000..cdc1989
 --- /dev/null
 +++ b/infra/relay/src/http/fastLane.test.ts
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,83 @@
 +import { afterEach, expect, it, vi } from "vite-plus/test";
 +
 +import { relayPublicMetadata } from "./Api.ts";
@@ -1336,6 +1336,10 @@ index 0000000..bcd6ac3
 +
 +const issuer = "https://relay.example.com";
 +const origin = "https://app.example.com/_relay-origin";
++const routePaths = [
++  "/v1/environments/:environmentId/status",
++  "/v1/client/t3chat-link-requests",
++];
 +
 +class Bridge {
 +  readonly env = { RELAY_ORIGIN_KEY: "transport-key" };
@@ -1351,20 +1355,24 @@ index 0000000..bcd6ac3
 +
 +it("runs public handlers before the original bridge starts", async () => {
 +  class TestBridge extends Bridge {}
-+  installRelayFastLane(TestBridge, relayPublicMetadata(issuer));
++  installRelayFastLane(TestBridge, relayPublicMetadata(issuer), routePaths);
 +  const worker = new TestBridge();
 +  const root = await worker.fetch(new Request(issuer));
 +  expect(root.status).toBe(302);
 +  expect(root.headers.get("location")).toBe("/docs");
 +  const write = new Request(issuer + "/v1/client/t3chat-link-requests", { method: "POST" });
 +  expect(await (await worker.fetch(write)).text()).toBe("worker");
++  expect((await worker.fetch(new Request(issuer + "/favicon.ico"))).status).toBe(404);
++  expect((await worker.fetch(new Request(issuer + "/v1/unknown"))).status).toBe(404);
++  expect(await (await worker.fetch(new Request(issuer + "/v1/hooks/unknown"))).text()).toBe("worker");
++  expect(await (await worker.fetch(new Request(issuer + "/v1/%65nvironments"))).text()).toBe("worker");
 +});
 +
 +it("forwards only supported application paths with the public credentials and private hop key", async () => {
 +  class TestBridge extends Bridge {}
 +  const forward = vi.fn<typeof fetch>().mockResolvedValue(new Response("origin"));
 +  vi.stubGlobal("fetch", forward);
-+  installRelayFastLane(TestBridge, relayPublicMetadata(issuer), origin);
++  installRelayFastLane(TestBridge, relayPublicMetadata(issuer), routePaths, origin);
 +  const worker = new TestBridge();
 +  const path = "/v1/environments/env%3Aone/status";
 +  const response = await worker.fetch(new Request(issuer + path, {
@@ -1396,7 +1404,7 @@ index 0000000..bcd6ac3
 +    .mockResolvedValueOnce(new Response(null, { status: 202 }))
 +    .mockRejectedValueOnce(new Error("origin down"));
 +  vi.stubGlobal("fetch", forward);
-+  installRelayFastLane(TestBridge, relayPublicMetadata(issuer), origin);
++  installRelayFastLane(TestBridge, relayPublicMetadata(issuer), routePaths, origin);
 +  const worker = new TestBridge();
 +  await worker.scheduled({});
 +  await worker.scheduled({});
@@ -1406,10 +1414,10 @@ index 0000000..bcd6ac3
 +});
 diff --git a/infra/relay/src/http/fastLane.ts b/infra/relay/src/http/fastLane.ts
 new file mode 100644
-index 0000000..bd472f6
+index 0000000..5fcba32
 --- /dev/null
 +++ b/infra/relay/src/http/fastLane.ts
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,173 @@
 +import type { relayPublicMetadata } from "./Api.ts";
 +
 +export const RELAY_CORS_OPTIONS = {
@@ -1515,9 +1523,11 @@ index 0000000..bd472f6
 +export function installRelayFastLane(
 +  entrypoint: { readonly prototype: RelayEntrypoint },
 +  metadata: ReturnType<typeof relayPublicMetadata>,
++  routePaths: readonly string[],
 +  originUrl?: string,
 +) {
 +  const fastLane = createRelayFastLane(metadata);
++  const routes = routePaths.map((path) => path.split("/"));
 +  const origin = originUrl ? new URL(originUrl) : undefined;
 +  const prototype = entrypoint.prototype;
 +  const originalFetch = prototype.fetch;
@@ -1553,6 +1563,20 @@ index 0000000..bd472f6
 +        new Response(null, { status: 503 }),
 +      );
 +    }
++    const { pathname } = new URL(request.url);
++    if (
++      plainPath.test(pathname) &&
++      pathname !== "/" &&
++      !hookPath.test(pathname) &&
++      !pathname.startsWith("/__rpc__/")
++    ) {
++      const segments = pathname.replace(/\/$/u, "").split("/");
++      const supported = routes.some((route) =>
++        route.length === segments.length &&
++        route.every((part, index) => part.startsWith(":") || part === segments[index]),
++      );
++      if (!supported) return new Response(null, { status: 404, headers: corsHeaders });
++    }
 +    return originalFetch.call(this, request);
 +  };
 +
@@ -1569,10 +1593,10 @@ index 0000000..bd472f6
 +}
 diff --git a/infra/relay/src/http/fastLaneBuild.ts b/infra/relay/src/http/fastLaneBuild.ts
 new file mode 100644
-index 0000000..35cf24f
+index 0000000..3bfa372
 --- /dev/null
 +++ b/infra/relay/src/http/fastLaneBuild.ts
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,56 @@
 +import type { WorkerProps } from "@alchemy.run/cloudflare";
 +
 +import type { relayPublicMetadata } from "./Api.ts";
@@ -1586,6 +1610,7 @@ index 0000000..35cf24f
 +export function relayFastLaneBuild(
 +  nativeModule: string,
 +  metadata: ReturnType<typeof relayPublicMetadata>,
++  routePaths: readonly string[],
 +  origin?: string,
 +): NonNullable<WorkerProps["build"]> {
 +  const shimId = "\0distilled:worker-entry:\0virtual:alchemy-entry:worker";
@@ -1606,7 +1631,7 @@ index 0000000..35cf24f
 +            return code.replace(
 +              shimDefault,
 +              `import { installRelayFastLane } from ${JSON.stringify(nativeModule)};
-+installRelayFastLane(userEntry.default, ${JSON.stringify(metadata)}, ${JSON.stringify(origin)});
++installRelayFastLane(userEntry.default, ${JSON.stringify(metadata)}, ${JSON.stringify(routePaths)}, ${JSON.stringify(origin)});
 +export default userEntry.default;`,
 +            );
 +          },
@@ -1702,7 +1727,7 @@ index 95b80d3..7fdd5d7 100644
        ? Effect.logWarning("Failed to prune expired relay state", {
            failures: failures.map((failure) => failure._tag),
 diff --git a/infra/relay/src/worker.ts b/infra/relay/src/worker.ts
-index 54bbf8a..013e141 100644
+index 54bbf8a..134d2c7 100644
 --- a/infra/relay/src/worker.ts
 +++ b/infra/relay/src/worker.ts
 @@ -1,3 +1,4 @@
@@ -1718,7 +1743,7 @@ index 54bbf8a..013e141 100644
  import { accountIds } from "./accountIds.ts";
  import { dispatchRelay, healthRoutes, isolateHandler, isolateValue } from "./isolateRouter.ts";
  import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
-@@ -60,23 +62,57 @@ export class Api extends Cloudflare.Worker<Api, {}>()("Api") {}
+@@ -60,23 +62,65 @@ export class Api extends Cloudflare.Worker<Api, {}>()("Api") {}
  
  export const layer = Api.make(
    RelayDeploymentConfig.pipe(
@@ -1762,11 +1787,19 @@ index 54bbf8a..013e141 100644
 +          Config.withDefault(false),
 +          Effect.orElseSucceed(() => false),
 +        );
++        const routePaths = [
++          ...new Set(
++            Object.values(RelayApi.groups).flatMap((group) =>
++              Object.values(group.endpoints).map((endpoint) => endpoint.path),
++            ),
++          ),
++        ];
 +        return {
 +          main: import.meta.filename,
 +          build: relayFastLaneBuild(
 +            fileURLToPath(new URL("./http/fastLane.ts", import.meta.url)),
 +            RelayHttpApi.relayPublicMetadata(relayPublicOrigin),
++            routePaths,
 +            originUrl?.href,
 +          ),
 +          env: {
@@ -1793,7 +1826,7 @@ index 54bbf8a..013e141 100644
      Effect.orDie,
    ),
    Effect.gen(function* () {
-@@ -139,9 +175,10 @@ export const layer = Api.make(
+@@ -139,9 +183,10 @@ export const layer = Api.make(
        hyperdriveId,
      });
      const hyperdrive = yield* Cloudflare.Hyperdrive.Connect(relayHyperdrive);
@@ -1806,7 +1839,7 @@ index 54bbf8a..013e141 100644
      });
  
      const managedEndpointTunnelBinding = yield* ManagedTunnelBinding.ManagedTunnel();
-@@ -358,8 +395,9 @@ export const layer = Api.make(
+@@ -358,8 +403,9 @@ export const layer = Api.make(
        },
      );
  
@@ -1818,7 +1851,7 @@ index 54bbf8a..013e141 100644
      const services = Layer.mergeAll(
        layerHostRequestRateLimiter,
        layerAgentActivityPublishRateLimiter,
-@@ -368,9 +406,20 @@ export const layer = Api.make(
+@@ -368,9 +414,20 @@ export const layer = Api.make(
        Layer.provideMerge(accounts.bearer),
        Layer.provideMerge(accounts.dpop),
        Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
@@ -1840,7 +1873,7 @@ index 54bbf8a..013e141 100644
  
      yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
        apnsDeliveryQueue,
-@@ -412,7 +461,7 @@ export const layer = Api.make(
+@@ -412,7 +469,7 @@ export const layer = Api.make(
        ).pipe(
          Effect.withSpan("relay.cron.prune_expired_state"),
          Observability.withSchemaErrorSpanAttributes,
@@ -1849,7 +1882,7 @@ index 54bbf8a..013e141 100644
        ),
      );
  
-@@ -435,24 +484,26 @@ export const layer = Api.make(
+@@ -435,24 +492,26 @@ export const layer = Api.make(
          isolateHandler,
        );
  
@@ -1889,7 +1922,7 @@ index 54bbf8a..013e141 100644
          ),
        ),
        mobileTelemetry: yield* router(
-@@ -469,7 +520,10 @@ export const layer = Api.make(
+@@ -469,7 +528,10 @@ export const layer = Api.make(
        mobile: yield* groupRouter(groups.mobile, RelayHttpApi.layerMobileApi),
        client: yield* groupRouter(groups.client, RelayHttpApi.layerClientApi),
        token: yield* groupRouter(groups.token, RelayHttpApi.layerTokenApi),
