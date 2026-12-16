@@ -62,11 +62,145 @@ index 612cc0e0..62e6853b 100644
      };
    }, [shouldRefreshWhileEmpty]);
  
+diff --git a/infra/relay/src/auth/DpopEnvironmentAccess.test.ts b/infra/relay/src/auth/DpopEnvironmentAccess.test.ts
+new file mode 100644
+index 0000000..88798f4
+--- /dev/null
++++ b/infra/relay/src/auth/DpopEnvironmentAccess.test.ts
+@@ -0,0 +1,121 @@
++import { expect, it } from "@effect/vitest";
++import { EnvironmentId } from "@t3tools/contracts";
++import { computeDpopAccessTokenHash, computeDpopJwkThumbprint } from "@t3tools/shared/dpop";
++import * as DateTime from "effect/DateTime";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Result from "effect/Result";
++import { eq } from "drizzle-orm";
++
++import { makePgliteRelayDb } from "../../testkit/PGliteRelayDb.ts";
++import { relayEnvironmentLinks, relayManagedEndpointAllocations } from "../persistence/schema.ts";
++import { DpopProofReplay, layer } from "./DpopProofs.ts";
++
++const environmentId = EnvironmentId.make("linked-environment");
++const url = "https://relay.example.com/v1/environments/linked-environment/status";
++const accessToken = "test-access-token";
++const now = DateTime.makeUnsafe("2026-12-16T20:00:00.000Z");
++const isoNow = DateTime.formatIso(now);
++const hostname = "prod-test.example.com";
++
++async function signProofs() {
++  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
++    "sign",
++    "verify",
++  ]);
++  const { x, y } = await crypto.subtle.exportKey("jwk", keys.publicKey);
++  if (!x || !y) throw new Error("Missing test public key coordinates");
++  const jwk = { kty: "EC", crv: "P-256", x, y } as const;
++  const header = Buffer.from(JSON.stringify({ typ: "dpop+jwt", alg: "ES256", jwk })).toString("base64url");
++  const sign = async (jti: string) => {
++    const payload = Buffer.from(
++      JSON.stringify({
++        htm: "POST",
++        htu: url,
++        jti,
++        iat: now.epochMilliseconds / 1_000,
++        ath: computeDpopAccessTokenHash(accessToken),
++      }),
++    ).toString("base64url");
++    const input = `${header}.${payload}`;
++    const signature = await crypto.subtle.sign(
++      { name: "ECDSA", hash: "SHA-256" },
++      keys.privateKey,
++      Buffer.from(input),
++    );
++    return `${input}.${Buffer.from(signature).toString("base64url")}`;
++  };
++  return { sign, thumbprint: computeDpopJwkThumbprint(jwk) };
++}
++
++it.effect("atomically spends a bound proof and loads only the current user's active environment", () =>
++  Effect.gen(function* () {
++    const fixture = yield* makePgliteRelayDb;
++    yield* Effect.promise(() =>
++      fixture.db.insert(relayEnvironmentLinks).values({
++        userId: "owner",
++        environmentId,
++        environmentPublicKey: "environment-key",
++        endpointHttpBaseUrl: `https://${hostname}`,
++        endpointWsBaseUrl: `wss://${hostname}`,
++        endpointProviderKind: "cloudflare_tunnel",
++        createdAt: isoNow,
++        updatedAt: isoNow,
++      }),
++    );
++    yield* Effect.promise(() =>
++      fixture.db.insert(relayManagedEndpointAllocations).values({
++        userId: "owner",
++        environmentId,
++        hostname,
++        tunnelName: "test-tunnel",
++        createdAt: isoNow,
++        updatedAt: isoNow,
++      }),
++    );
++    const key = yield* Effect.promise(signProofs);
++    const proofs = yield* DpopProofReplay.pipe(Effect.provide(layer.pipe(Layer.provide(fixture.layer))));
++    const input = {
++      method: "POST",
++      url,
++      now,
++      environmentId,
++      userId: "owner",
++      expectedAccessToken: accessToken,
++      expectedThumbprint: key.thumbprint,
++    };
++    const proof = yield* Effect.promise(() => key.sign("first"));
++    const request = proofs.verifyForEnvironment({ ...input, proof });
++    const results = yield* Effect.all([Effect.result(request), Effect.result(request)], {
++      concurrency: "unbounded",
++    });
++    const accepted = results.filter(Result.isSuccess);
++    expect(accepted).toHaveLength(1);
++    expect(accepted[0]?.success).toMatchObject({
++      thumbprint: key.thumbprint,
++      link: { environmentId, environmentPublicKey: "environment-key" },
++      allocation: { hostname },
++    });
++    expect(results.filter(Result.isFailure)[0]?.failure).toMatchObject({ code: "replayed" });
++
++    const unlinkedProof = yield* Effect.promise(() => key.sign("unlinked"));
++    const unlinked = yield* proofs.verifyForEnvironment({
++      ...input,
++      proof: unlinkedProof,
++      userId: "another-user",
++    });
++    expect(unlinked).toMatchObject({ link: null, allocation: null });
++    expect(yield* Effect.flip(proofs.verifyAndConsume({ ...input, proof: unlinkedProof })))
++      .toMatchObject({ code: "replayed" });
++
++    yield* Effect.promise(() =>
++      fixture.db
++        .update(relayEnvironmentLinks)
++        .set({ revokedAt: isoNow })
++        .where(eq(relayEnvironmentLinks.userId, "owner")),
++    );
++    const revokedProof = yield* Effect.promise(() => key.sign("revoked"));
++    const revoked = yield* proofs.verifyForEnvironment({ ...input, proof: revokedProof });
++    expect(revoked).toMatchObject({ link: null, allocation: null });
++  }),
++);
 diff --git a/infra/relay/src/auth/DpopProofs.ts b/infra/relay/src/auth/DpopProofs.ts
-index 53841035..3d35140e 100644
+index 5384103..ed3b094 100644
 --- a/infra/relay/src/auth/DpopProofs.ts
 +++ b/infra/relay/src/auth/DpopProofs.ts
-@@ -8,7 +8,7 @@ import { lt } from "drizzle-orm";
+@@ -3,15 +3,21 @@ import * as DateTime from "effect/DateTime";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+ import * as Schema from "effect/Schema";
+-import { lt } from "drizzle-orm";
++import { and, eq, isNull, lt } from "drizzle-orm";
+ 
++import type { RelayClientEnvironmentRecord } from "@t3tools/contracts/relay";
  import {
    DPOP_MAX_CLOCK_SKEW_SECONDS,
    DpopVerificationFailureCode,
@@ -74,8 +208,146 @@ index 53841035..3d35140e 100644
 +  verifyDpopProofWebCrypto,
  } from "@t3tools/shared/dpop";
  import * as RelayDb from "../db.ts";
- import { relayDpopProofs } from "../persistence/schema.ts";
-@@ -108,14 +108,16 @@ const make = Effect.gen(function* () {
+-import { relayDpopProofs } from "../persistence/schema.ts";
++import type { ManagedEndpointAllocation } from "../environments/ManagedEndpointAllocations.ts";
++import {
++  relayDpopProofs,
++  relayEnvironmentLinks,
++  relayManagedEndpointAllocations,
++} from "../persistence/schema.ts";
+ 
+ export class DpopProofReplayPersistenceError extends Schema.TaggedError<DpopProofReplayPersistenceError>()(
+   "DpopProofReplayPersistenceError",
+@@ -46,23 +52,49 @@ export class DpopProofRejected extends Schema.TaggedError<DpopProofRejected>()(
+   }
+ }
+ 
++interface VerifyInput {
++  readonly proof: string | undefined;
++  readonly method: string;
++  readonly url: string;
++  readonly expectedThumbprint?: string;
++  readonly expectedAccessToken?: string;
++  readonly now: DateTime.DateTime;
++}
++
++interface VerifiedProof {
++  readonly thumbprint: string;
++  readonly jti: string;
++  readonly iat: number;
++  readonly expiresAt: DateTime.DateTime;
++}
++
++export interface EnvironmentDpopAccess {
++  readonly userId: string;
++  readonly environmentId: RelayClientEnvironmentRecord["environmentId"];
++  readonly thumbprint: string;
++  readonly link: (Pick<RelayClientEnvironmentRecord, "environmentId" | "endpoint"> & {
++    readonly environmentPublicKey: string;
++  }) | null;
++  readonly allocation: ManagedEndpointAllocation | null;
++}
++
+ export class DpopProofReplay extends Context.Service<
+   DpopProofReplay,
+   {
+-    readonly verifyAndConsume: (input: {
+-      readonly proof: string | undefined;
+-      readonly method: string;
+-      readonly url: string;
+-      readonly expectedThumbprint?: string;
+-      readonly expectedAccessToken?: string;
+-      readonly now: DateTime.DateTime;
+-    }) => Effect.Effect<string, DpopProofRejected | DpopProofReplayPersistenceError>;
+-    readonly consume: (input: {
+-      readonly thumbprint: string;
+-      readonly jti: string;
+-      readonly iat: number;
+-      readonly expiresAt: DateTime.DateTime;
+-    }) => Effect.Effect<boolean, DpopProofReplayPersistenceError>;
++    readonly verifyAndConsume: (
++      input: VerifyInput,
++    ) => Effect.Effect<string, DpopProofRejected | DpopProofReplayPersistenceError>;
++    readonly verifyForEnvironment: (
++      input: VerifyInput & {
++        readonly expectedThumbprint: string;
++        readonly expectedAccessToken: string;
++        readonly userId: string;
++        readonly environmentId: RelayClientEnvironmentRecord["environmentId"];
++      },
++    ) => Effect.Effect<EnvironmentDpopAccess, DpopProofRejected | DpopProofReplayPersistenceError>;
++    readonly consume: (
++      input: VerifiedProof,
++    ) => Effect.Effect<boolean, DpopProofReplayPersistenceError>;
+     readonly pruneExpired: Effect.Effect<void, DpopProofReplayPersistenceError>;
+   }
+ >()("t3code-relay/auth/DpopProofs/DpopProofReplay") {}
+@@ -70,52 +102,53 @@ export class DpopProofReplay extends Context.Service<
+ const make = Effect.gen(function* () {
+   const db = yield* RelayDb.RelayDb;
+ 
++  const insertProof = (proof: VerifiedProof, now: DateTime.DateTime) =>
++    db
++      .insert(relayDpopProofs)
++      .values({
++        thumbprint: proof.thumbprint,
++        jti: proof.jti,
++        iat: proof.iat,
++        expiresAt: DateTime.formatIso(proof.expiresAt),
++        createdAt: DateTime.formatIso(now),
++      })
++      .onConflictDoNothing()
++      .returning({ jti: relayDpopProofs.jti });
++
++  const consumeError = (proof: VerifiedProof) => (cause: unknown) =>
++    new DpopProofReplayPersistenceError({
++      operation: "consume",
++      thumbprint: proof.thumbprint,
++      jti: proof.jti,
++      iat: proof.iat,
++      cause,
++    });
++
+   const consume: DpopProofReplay["Service"]["consume"] = Effect.fn("relay.dpop_proofs.consume")(
+-    function* (input) {
+-      const createdAt = DateTime.formatIso(yield* DateTime.now);
+-      const inserted = yield* db
+-        .insert(relayDpopProofs)
+-        .values({
+-          thumbprint: input.thumbprint,
+-          jti: input.jti,
+-          iat: input.iat,
+-          expiresAt: DateTime.formatIso(input.expiresAt),
+-          createdAt,
+-        })
+-        .onConflictDoNothing()
+-        .returning({ jti: relayDpopProofs.jti })
+-        .pipe(
+-          Effect.mapError(
+-            (cause) =>
+-              new DpopProofReplayPersistenceError({
+-                operation: "consume",
+-                thumbprint: input.thumbprint,
+-                jti: input.jti,
+-                iat: input.iat,
+-                cause,
+-              }),
+-          ),
+-        );
++    function* (proof) {
++      const inserted = yield* insertProof(proof, yield* DateTime.now).pipe(
++        Effect.mapError(consumeError(proof)),
++      );
+       return inserted.length > 0;
+     },
+   );
+ 
+-  const verifyAndConsume: DpopProofReplay["Service"]["verifyAndConsume"] = Effect.fn(
+-    "relay.dpop_proofs.verify_and_consume",
+-  )(function* (input) {
++  const verify = Effect.fn("relay.dpop_proofs.verify")(function* (input: VerifyInput) {
+     yield* Effect.annotateCurrentSpan({
+       "relay.dpop.method": input.method,
        "relay.dpop.expected_thumbprint_present": input.expectedThumbprint !== undefined,
        "relay.dpop.expected_access_token_present": input.expectedAccessToken !== undefined,
      });
@@ -100,6 +372,122 @@ index 53841035..3d35140e 100644
      if (!result.ok) {
        yield* Effect.logWarning("relay dpop proof rejected", {
          code: result.code,
+@@ -129,29 +162,91 @@ const make = Effect.gen(function* () {
+         code: result.code,
+       });
+     }
+-    const consumed = yield* consume({
++    return {
+       thumbprint: result.thumbprint,
+       jti: result.jti,
+       iat: result.iat,
+       // The time check floors the clock to seconds, so the proof passes until the
+       // end of second `iat + DPOP_MAX_CLOCK_SKEW_SECONDS`.
+       expiresAt: DateTime.makeUnsafe((result.iat + DPOP_MAX_CLOCK_SKEW_SECONDS + 1) * 1_000),
++    } satisfies VerifiedProof;
++  });
++
++  const rejectReplay = (proof: VerifiedProof) =>
++    Effect.logWarning("relay dpop proof replay rejected", {
++      thumbprint: proof.thumbprint,
++      jti: proof.jti,
++      iat: proof.iat,
++    }).pipe(Effect.andThen(Effect.fail(new DpopProofRejected({ code: "replayed" }))));
++
++  const annotateProof = (proof: VerifiedProof) =>
++    Effect.annotateCurrentSpan({
++      "relay.dpop.thumbprint": proof.thumbprint,
++      "relay.dpop.iat": proof.iat,
+     });
+-    if (!consumed) {
+-      yield* Effect.logWarning("relay dpop proof replay rejected", {
+-        thumbprint: result.thumbprint,
+-        jti: result.jti,
+-        iat: result.iat,
+-      });
+-      return yield* new DpopProofRejected({
+-        code: "replayed",
+-      });
+-    }
+-    yield* Effect.annotateCurrentSpan({
+-      "relay.dpop.thumbprint": result.thumbprint,
+-      "relay.dpop.iat": result.iat,
+-    });
+-    return result.thumbprint;
++
++  const verifyAndConsume: DpopProofReplay["Service"]["verifyAndConsume"] = Effect.fn(
++    "relay.dpop_proofs.verify_and_consume",
++  )(function* (input) {
++    const proof = yield* verify(input);
++    if (!(yield* consume(proof))) return yield* rejectReplay(proof);
++    yield* annotateProof(proof);
++    return proof.thumbprint;
++  });
++
++  const verifyForEnvironment: DpopProofReplay["Service"]["verifyForEnvironment"] = Effect.fn(
++    "relay.dpop_proofs.verify_for_environment",
++  )(function* (input) {
++    const proof = yield* verify(input);
++    // The insert returns no row on replay. Left joins consume a valid proof
++    // even when its link is absent or revoked.
++    const consumed = db.$with("consumed_dpop").as(insertProof(proof, yield* DateTime.now));
++    const [row] = yield* db
++      .with(consumed)
++      .select({
++        link: {
++          environmentPublicKey: relayEnvironmentLinks.environmentPublicKey,
++          httpBaseUrl: relayEnvironmentLinks.endpointHttpBaseUrl,
++          wsBaseUrl: relayEnvironmentLinks.endpointWsBaseUrl,
++          providerKind: relayEnvironmentLinks.endpointProviderKind,
++        },
++        allocation: relayManagedEndpointAllocations,
++      })
++      .from(consumed)
++      .leftJoin(
++        relayEnvironmentLinks,
++        and(
++          eq(relayEnvironmentLinks.userId, input.userId),
++          eq(relayEnvironmentLinks.environmentId, input.environmentId),
++          isNull(relayEnvironmentLinks.revokedAt),
++        ),
++      )
++      .leftJoin(
++        relayManagedEndpointAllocations,
++        and(
++          eq(relayManagedEndpointAllocations.userId, relayEnvironmentLinks.userId),
++          eq(relayManagedEndpointAllocations.environmentId, relayEnvironmentLinks.environmentId),
++        ),
++      )
++      .pipe(Effect.mapError(consumeError(proof)));
++    if (!row) return yield* rejectReplay(proof);
++    yield* annotateProof(proof);
++    return {
++      userId: input.userId,
++      environmentId: input.environmentId,
++      thumbprint: proof.thumbprint,
++      link: row.link && {
++        environmentId: input.environmentId,
++        environmentPublicKey: row.link.environmentPublicKey,
++        endpoint: {
++          httpBaseUrl: row.link.httpBaseUrl,
++          wsBaseUrl: row.link.wsBaseUrl,
++          providerKind:
++            row.link.providerKind as RelayClientEnvironmentRecord["endpoint"]["providerKind"],
++        },
++      },
++      allocation: row.allocation,
++    };
+   });
+ 
+   const pruneExpired: DpopProofReplay["Service"]["pruneExpired"] = Effect.gen(function* () {
+@@ -174,6 +269,7 @@ const make = Effect.gen(function* () {
+ 
+   return DpopProofReplay.of({
+     verifyAndConsume,
++    verifyForEnvironment,
+     consume,
+     pruneExpired,
+   });
 diff --git a/infra/relay/src/auth/IdentityProvider.ts b/infra/relay/src/auth/IdentityProvider.ts
 index eff8a24a..26df8974 100644
 --- a/infra/relay/src/auth/IdentityProvider.ts
@@ -147,7 +535,7 @@ index eff8a24a..26df8974 100644
              primaryEmail: user.primaryEmailAddress?.emailAddress ?? null,
              verifiedEmails: user.emailAddresses
 diff --git a/infra/relay/src/environments/EnvironmentConnector.ts b/infra/relay/src/environments/EnvironmentConnector.ts
-index e9862fa1..9da59171 100644
+index e9862fa..0e15d36 100644
 --- a/infra/relay/src/environments/EnvironmentConnector.ts
 +++ b/infra/relay/src/environments/EnvironmentConnector.ts
 @@ -5,7 +5,7 @@ import {
@@ -159,7 +547,76 @@ index e9862fa1..9da59171 100644
  import {
    RelayCloudEnvironmentHealthProofPayload,
    RelayEnvironmentHealthResponse,
-@@ -378,9 +378,23 @@ const make = Effect.gen(function* () {
+@@ -43,10 +43,10 @@ import * as HttpClient from "effect/http/HttpClient";
+ import * as HttpClientError from "effect/http/HttpClientError";
+ 
+ import { diagnoseEndpointFailure } from "./endpointFailure.ts";
+-import * as EnvironmentLinks from "./EnvironmentLinks.ts";
+ import * as ManagedEndpointAllocations from "./ManagedEndpointAllocations.ts";
+ import * as RelayConfiguration from "../Config.ts";
+ import * as CloudMintSigner from "../auth/CloudMintSigner.ts";
++import type { EnvironmentDpopAccess } from "../auth/DpopProofs.ts";
+ import { isManagedEndpointHostname } from "../deploymentConfig.ts";
+ 
+ function environmentConnectNotAuthorizedReasonMessage(
+@@ -128,26 +128,25 @@ export type EnvironmentConnectorError =
+   | EnvironmentConnectNotAuthorized
+   | EnvironmentMintRequestFailed
+   | EnvironmentMintRequestTimedOut
+-  | EnvironmentMintResponseInvalid
+-  | EnvironmentLinks.EnvironmentLinkLookupPersistenceError
+-  | ManagedEndpointAllocations.ManagedEndpointAllocationPersistenceError;
++  | EnvironmentMintResponseInvalid;
+ 
+ const ENVIRONMENT_MINT_REQUEST_TIMEOUT_MS = 10_000;
+ const ENVIRONMENT_HEALTH_CLOCK_SKEW_MILLIS = 60 * 1_000;
+ 
++interface ConnectOperation {
++  readonly access: EnvironmentDpopAccess;
++  readonly deviceId?: string;
++}
++
+ export class EnvironmentConnector extends Context.Service<
+   EnvironmentConnector,
+   {
+-    readonly connect: (input: {
+-      readonly userId: string;
+-      readonly environmentId: string;
+-      readonly clientProofKeyThumbprint: string;
+-      readonly deviceId?: string;
+-    }) => Effect.Effect<RelayEnvironmentConnectResponse, EnvironmentConnectorError>;
+-    readonly status: (input: {
+-      readonly userId: string;
+-      readonly environmentId: string;
+-    }) => Effect.Effect<RelayEnvironmentStatusResponse, EnvironmentConnectorError>;
++    readonly connect: (
++      input: ConnectOperation,
++    ) => Effect.Effect<RelayEnvironmentConnectResponse, EnvironmentConnectorError>;
++    readonly status: (
++      input: EnvironmentDpopAccess,
++    ) => Effect.Effect<RelayEnvironmentStatusResponse, EnvironmentConnectorError>;
+   }
+ >()("t3code-relay/environments/EnvironmentConnector") {}
+ 
+@@ -296,7 +295,7 @@ export interface ManagedEndpointValidationFailure {
+ }
+ 
+ export function validateManagedEndpoint(input: {
+-  readonly link: EnvironmentLinks.RelayLinkedEnvironmentRecord;
++  readonly link: NonNullable<EnvironmentDpopAccess["link"]>;
+   readonly allocation: ManagedEndpointAllocations.ManagedEndpointAllocation | null;
+   readonly baseDomain: string | undefined;
+ }): Result.Result<RelayManagedEndpoint, ManagedEndpointValidationFailure> {
+@@ -369,8 +368,6 @@ export function validateManagedEndpoint(input: {
+ }
+ 
+ const make = Effect.gen(function* () {
+-  const links = yield* EnvironmentLinks.EnvironmentLinks;
+-  const allocations = yield* ManagedEndpointAllocations.ManagedEndpointAllocations;
+   const settings = yield* RelayConfiguration.RelayConfiguration;
+   const httpClient = yield* HttpClient.HttpClient;
+   const random = yield* SecureRandom.SecureRandom;
+@@ -378,13 +375,25 @@ const make = Effect.gen(function* () {
    const mint = yield* CloudMintSigner.CloudMintSigner;
    const relayIssuer = normalizeRelayIssuer(settings.relayIssuer);
    const makeEnvironmentClient = (httpBaseUrl: string) =>
@@ -176,25 +633,42 @@ index e9862fa1..9da59171 100644
 +      cause instanceof EnvironmentMintRequestFailed ||
 +      cause instanceof EnvironmentConnectNotAuthorized ||
 +      cause instanceof EnvironmentMintRequestTimedOut ||
-+      cause instanceof EnvironmentMintResponseInvalid ||
-+      cause instanceof EnvironmentLinks.EnvironmentLinkLookupPersistenceError ||
-+      cause instanceof ManagedEndpointAllocations.ManagedEndpointAllocationPersistenceError
++      cause instanceof EnvironmentMintResponseInvalid
 +        ? cause
 +        : new EnvironmentMintRequestFailed({ environmentId, operation, cause: cause as never });
 +
    const resolveManagedEndpoint = Effect.fn("relay.environment_connector.resolve_managed_endpoint")(
      function* (input: {
        readonly operation: "connect" | "status";
-@@ -406,7 +420,7 @@ const make = Effect.gen(function* () {
+-      readonly link: EnvironmentLinks.RelayLinkedEnvironmentRecord;
++      readonly link: NonNullable<EnvironmentDpopAccess["link"]>;
+       readonly allocation: ManagedEndpointAllocations.ManagedEndpointAllocation | null;
+     }) {
+       const result = validateManagedEndpoint({
+@@ -406,19 +415,13 @@ const make = Effect.gen(function* () {
      },
    );
  
 -  return EnvironmentConnector.of({
+-    status: Effect.fn("relay.environment_connector.status")(function* (input) {
 +  const impl = {
-     status: Effect.fn("relay.environment_connector.status")(function* (input) {
++    status: Effect.fn("relay.environment_connector.status")(function* (input: EnvironmentDpopAccess) {
        yield* Effect.annotateCurrentSpan({
          "relay.environment_id": input.environmentId,
-@@ -481,7 +495,7 @@ const make = Effect.gen(function* () {
+         "relay.operation": "status",
+       });
+-      const { link, allocation } = yield* Effect.all(
+-        {
+-          link: links.getForUser(input),
+-          allocation: allocations.get(input),
+-        },
+-        { concurrency: 2 },
+-      );
++      const { link, allocation } = input;
+       if (!link) {
+         return yield* new EnvironmentConnectNotAuthorized({
+           environmentId: input.environmentId,
+@@ -481,7 +484,7 @@ const make = Effect.gen(function* () {
        const checkedAt = DateTime.formatIso(now);
        const traceId = yield* currentTraceId;
        const environmentClient = yield* makeEnvironmentClient(endpoint.httpBaseUrl);
@@ -203,7 +677,56 @@ index e9862fa1..9da59171 100644
          withoutRedirects,
          Effect.match({
            onFailure: (cause) => ({ _tag: "Failure" as const, cause }),
-@@ -645,7 +659,7 @@ const make = Effect.gen(function* () {
+@@ -561,27 +564,24 @@ const make = Effect.gen(function* () {
+         descriptor: decoded.descriptor,
+       };
+     }),
+-    connect: Effect.fn("relay.environment_connector.connect")(function* (input) {
++    connect: Effect.fn("relay.environment_connector.connect")(function* ({
++      access: input,
++      deviceId,
++    }: ConnectOperation) {
+       yield* Effect.annotateCurrentSpan({
+         "relay.environment_id": input.environmentId,
+         "relay.operation": "connect",
+-        "relay.connect.has_device_id": input.deviceId !== undefined,
+-        ...(input.deviceId ? { "relay.mobile.device_id": input.deviceId } : {}),
++        "relay.connect.has_device_id": deviceId !== undefined,
++        ...(deviceId ? { "relay.mobile.device_id": deviceId } : {}),
+       });
+-      if (input.clientProofKeyThumbprint.trim().length === 0) {
++      const { link, allocation, thumbprint } = input;
++      if (thumbprint.trim().length === 0) {
+         return yield* new EnvironmentConnectNotAuthorized({
+           environmentId: input.environmentId,
+           operation: "connect",
+           reason: "client_proof_key_thumbprint_missing",
+         });
+       }
+-      const { link, allocation } = yield* Effect.all(
+-        {
+-          link: links.getForUser(input),
+-          allocation: allocations.get(input),
+-        },
+-        { concurrency: 2 },
+-      );
+       if (!link) {
+         return yield* new EnvironmentConnectNotAuthorized({
+           environmentId: input.environmentId,
+@@ -623,9 +623,9 @@ const make = Effect.gen(function* () {
+         iat: Math.floor(now.epochMilliseconds / 1_000),
+         exp: Math.floor(expiresAt.epochMilliseconds / 1_000),
+         environmentId: link.environmentId,
+-        clientProofKeyThumbprint: input.clientProofKeyThumbprint,
+-        cnf: { jkt: input.clientProofKeyThumbprint },
+-        ...(input.deviceId ? { deviceId: input.deviceId } : {}),
++        clientProofKeyThumbprint: thumbprint,
++        cnf: { jkt: thumbprint },
++        ...(deviceId ? { deviceId } : {}),
+         nonce,
+         scope: ["environment:connect"],
+       } satisfies RelayCloudMintCredentialProofPayload;
+@@ -645,7 +645,7 @@ const make = Effect.gen(function* () {
            ),
          );
        const environmentClient = yield* makeEnvironmentClient(endpoint.httpBaseUrl);
@@ -212,24 +735,28 @@ index e9862fa1..9da59171 100644
          .t3MintCredential({ payload: { proof } })
          .pipe(
            withoutRedirects,
-@@ -698,6 +712,21 @@ const make = Effect.gen(function* () {
+@@ -681,7 +681,7 @@ const make = Effect.gen(function* () {
+         response: decoded,
+         environmentId: input.environmentId,
+         requestNonce: nonce,
+-        clientProofKeyThumbprint: input.clientProofKeyThumbprint,
++        clientProofKeyThumbprint: thumbprint,
+         environmentPublicKeys: [link.environmentPublicKey],
+         relayIssuer,
+       }).pipe(Effect.provideService(Signature.Signature, signature));
+@@ -698,6 +698,16 @@ const make = Effect.gen(function* () {
          expiresAt: decoded.expiresAt,
        };
      }),
 +  };
 +  return EnvironmentConnector.of({
-+    status: ((input: { readonly userId: string; readonly environmentId: string }) =>
++    status: ((input: EnvironmentDpopAccess) =>
 +      impl.status(input).pipe(
 +        Effect.mapError(normalizeConnectorCause("status", input.environmentId)),
 +      )) as never,
-+    connect: ((input: {
-+      readonly userId: string;
-+      readonly environmentId: string;
-+      readonly clientProofKeyThumbprint: string;
-+      readonly deviceId?: string;
-+    }) =>
++    connect: ((input: ConnectOperation) =>
 +      impl.connect(input).pipe(
-+        Effect.mapError(normalizeConnectorCause("connect", input.environmentId)),
++        Effect.mapError(normalizeConnectorCause("connect", input.access.environmentId)),
 +      )) as never,
    });
  });
@@ -279,7 +806,7 @@ index 625ce46c..1687d671 100644
          Effect.mapError(
            (cause) =>
 diff --git a/infra/relay/src/http/Api.ts b/infra/relay/src/http/Api.ts
-index b57593df..ee42ebf5 100644
+index b57593d..3a5a503 100644
 --- a/infra/relay/src/http/Api.ts
 +++ b/infra/relay/src/http/Api.ts
 @@ -31,6 +31,7 @@ import {
@@ -389,6 +916,105 @@ index b57593df..ee42ebf5 100644
  export const layerHealthApi = HttpApiBuilder.group(
    RelayApi,
    "health",
+@@ -1343,13 +1349,15 @@ export const layerDpopClientApi = HttpApiBuilder.group(
+             if (!requestedThumbprint || requestedThumbprint !== proofKeyThumbprint) {
+               return yield* new HttpApiError.Unauthorized({});
+             }
+-            const clientProofKeyThumbprint = yield* requireDpopThumbprint(proofKeyThumbprint, {
++            const access = yield* dpopProofs.verifyForEnvironment({
++              ...(yield* readDpopRequest),
++              expectedThumbprint: proofKeyThumbprint,
+               expectedAccessToken: token,
+-            }).pipe(Effect.provideService(DpopProofs.DpopProofReplay, dpopProofs));
+-            return yield* connector.connect({
+               userId,
+               environmentId: params.environmentId,
+-              clientProofKeyThumbprint,
++            });
++            return yield* connector.connect({
++              access,
+               ...(payload.deviceId ? { deviceId: payload.deviceId } : {}),
+             });
+           },
+@@ -1390,13 +1398,14 @@ export const layerDpopClientApi = HttpApiBuilder.group(
+             const { params } = args;
+             const { userId, token } = yield* RelayClientPrincipal;
+             const proofKeyThumbprint = yield* requireDpopPrincipalScope("environment:status");
+-            yield* requireDpopThumbprint(proofKeyThumbprint, {
++            const access = yield* dpopProofs.verifyForEnvironment({
++              ...(yield* readDpopRequest),
++              expectedThumbprint: proofKeyThumbprint,
+               expectedAccessToken: token,
+-            }).pipe(Effect.provideService(DpopProofs.DpopProofReplay, dpopProofs));
+-            return yield* connector.status({
+               userId,
+               environmentId: params.environmentId,
+             });
++            return yield* connector.status(access);
+           },
+           mapRelayCommonApiErrors("invalid_dpop"),
+           mapErrorTags({
+@@ -1994,24 +2003,31 @@ const requireDpopPrincipalScope = Effect.fn("relay.api.require_dpop_principal_sc
+   return principal.proofKeyThumbprint;
+ });
+ 
+-const requireDpopThumbprint = Effect.fn("relay.api.require_dpop_thumbprint")(function* (
+-  expectedThumbprint: string,
+-  options?: {
+-    readonly expectedAccessToken?: string;
+-  },
+-) {
++const readDpopRequest = Effect.gen(function* () {
+   const request = yield* HttpServerRequest.HttpServerRequest;
+   const now = yield* DateTime.now;
+   const url = HttpServerRequest.toURL(request);
+   if (url._tag === "None") {
+     return yield* new HttpApiError.Unauthorized({});
+   }
+-  const dpopProofs = yield* DpopProofs.DpopProofReplay;
+-  return yield* dpopProofs.verifyAndConsume({
++  return {
+     proof: request.headers.dpop,
+     method: request.method,
+     url: url.value.href,
+     now,
++  };
++});
++
++const requireDpopThumbprint = Effect.fn("relay.api.require_dpop_thumbprint")(function* (
++  expectedThumbprint: string,
++  options?: {
++    readonly expectedAccessToken?: string;
++  },
++) {
++  const request = yield* readDpopRequest;
++  const dpopProofs = yield* DpopProofs.DpopProofReplay;
++  return yield* dpopProofs.verifyAndConsume({
++    ...request,
+     expectedThumbprint,
+     ...(options?.expectedAccessToken ? { expectedAccessToken: options.expectedAccessToken } : {}),
+   });
+@@ -2020,18 +2036,10 @@ const requireDpopThumbprint = Effect.fn("relay.api.require_dpop_thumbprint")(fun
+ const requireDpopProof = Effect.fn("relay.api.require_dpop_proof")(function* (options?: {
+   readonly expectedAccessToken?: string;
+ }) {
+-  const request = yield* HttpServerRequest.HttpServerRequest;
+-  const now = yield* DateTime.now;
+-  const url = HttpServerRequest.toURL(request);
+-  if (url._tag === "None") {
+-    return yield* new HttpApiError.Unauthorized({});
+-  }
++  const request = yield* readDpopRequest;
+   const dpopProofs = yield* DpopProofs.DpopProofReplay;
+   return yield* dpopProofs.verifyAndConsume({
+-    proof: request.headers.dpop,
+-    method: request.method,
+-    url: url.value.href,
+-    now,
++    ...request,
+     ...(options?.expectedAccessToken ? { expectedAccessToken: options.expectedAccessToken } : {}),
+   });
+ });
 diff --git a/infra/relay/src/http/fastLane.ts b/infra/relay/src/http/fastLane.ts
 new file mode 100644
 index 00000000..5e5d01fc
@@ -542,10 +1168,10 @@ index 00000000..5b59c5f8
 +  };
 +}
 diff --git a/infra/relay/src/runtime.ts b/infra/relay/src/runtime.ts
-index 95b80d3..38de223 100644
+index 95b80d3..f56af0f 100644
 --- a/infra/relay/src/runtime.ts
 +++ b/infra/relay/src/runtime.ts
-@@ -82,6 +82,14 @@ const layerRelayApi = Layer.mergeAll(
+@@ -82,6 +82,13 @@ const layerRelayApi = Layer.mergeAll(
    RelayHttpApi.layerHostEnrollmentApi,
  );
  
@@ -553,14 +1179,13 @@ index 95b80d3..38de223 100644
 +  Layer.provideMerge(EnvironmentConnector.layer),
 +  Layer.provideMerge(DpopProofs.layer),
 +  Layer.provideMerge(RelayTokens.layer.pipe(Layer.provideMerge(CloudMintSigner.layer))),
-+  Layer.provideMerge(Layer.mergeAll(EnvironmentLinks.layer, ManagedEndpointAllocations.layer)),
 +  Layer.provideMerge(layerWebcrypto),
 +);
 +
  /**
   * Full relay domain runtime composed from only its external boundaries
   * (`RelayDb`, `RelayConfiguration`, `IdentityProvider`, `HttpClient`,
-@@ -91,7 +99,6 @@ const layerRelayApi = Layer.mergeAll(
+@@ -91,7 +98,6 @@ const layerRelayApi = Layer.mergeAll(
  export const layerRelayRuntime = Layer.empty.pipe(
    Layer.provideMerge(MobileRegistrations.layer),
    Layer.provideMerge(AgentActivityPublisher.layer),
@@ -568,7 +1193,7 @@ index 95b80d3..38de223 100644
    Layer.provideMerge(
      HostRequests.layer.pipe(
        Layer.provideMerge(EnvironmentLinker.layer),
-@@ -109,7 +116,6 @@ export const layerRelayRuntime = Layer.empty.pipe(
+@@ -109,7 +115,6 @@ export const layerRelayRuntime = Layer.empty.pipe(
      ),
    ),
    Layer.provideMerge(ManagedEndpointProvider.layer),
@@ -576,19 +1201,8 @@ index 95b80d3..38de223 100644
    Layer.provideMerge(ApnsDeliveries.layer),
    Layer.provideMerge(
      FcmDeliveries.layer.pipe(
-@@ -125,19 +131,11 @@ export const layerRelayRuntime = Layer.empty.pipe(
-   Layer.provideMerge(ApnsDeliveryQueue.layer),
-   Layer.provideMerge(Layer.mergeAll(AgentActivityRows.layer, Devices.layer)),
-   Layer.provideMerge(EnvironmentCredentials.layer),
--  Layer.provideMerge(
--    Layer.mergeAll(
--      CloudflareApiPause.layer,
--      EnvironmentLinks.layer,
--      ManagedEndpointAllocations.layer,
--      ManagedTunnelLimits.layer,
--    ),
--  ),
-+  Layer.provideMerge(Layer.mergeAll(CloudflareApiPause.layer, ManagedTunnelLimits.layer)),
+@@ -135,9 +140,8 @@ export const layerRelayRuntime = Layer.empty.pipe(
+   ),
    Layer.provideMerge(Layer.mergeAll(LiveActivities.layer, T3ChatAccounts.layer)),
    Layer.provideMerge(DeliveryAttempts.layer),
 -  Layer.provideMerge(RelayTokens.layer.pipe(Layer.provideMerge(CloudMintSigner.layer))),
