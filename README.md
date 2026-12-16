@@ -11,12 +11,12 @@ Run from the repository root on the deployment host. The default selects the hig
 ```sh
 scripts/sync-upstream
 # Commit and push the updated pin to main before building.
-gh workflow run build.yml -f release=true
+gh workflow run build.yml
 # After GitHub Actions succeeds
 scripts/deploy
 ```
 
-Check the public version and sign in to T3 Connect. Once the release is healthy, record the new pin.
+CI builds only the web image (artifact `web-<sha>`); the environment server is pure upstream and is never built here. Check the public version and sign in to T3 Connect. Once the deployment is healthy, record the new pin.
 
 ```sh
 git add t3code
@@ -48,9 +48,9 @@ If a patch conflicts, the submodule stays on its prior revision. Fix the affecte
 
 `RELAY_UNLIMITED_TUNNELS=true` skips the default T3 Connect cap. An explicit per-account database override still takes precedence. The relay returns `maxTunnelsOverride: -1` for unlimited accounts, so the web app hides the capacity meter. Cloudflare service quotas still apply.
 
-The build archives the clean submodule and applies [relay infrastructure](patches/relay.patch), [unlimited tunnels](patches/unlimited.patch), [Clerk migration](patches/clerk-migration.patch), [PWA title bar](patches/pwa-titlebar.patch), [voice transcription](patches/voice-transcription.patch), [OpenAI dictation settings](patches/openai-voice.patch) and [Tailwind scan exclusions](patches/tailwind-scan.patch) in that order. The Tailwind exclusions stop the generated checkout from scanning dependency symlinks and build output; the web build also limits its compiler workers. [self-host](self-host) supplies the Alchemy entry point and identity adapter. The stack keeps the existing Hyperdrive and Alchemy resource names, places the Worker in `aws:ap-south-1` and requires neither PlanetScale nor Axiom. Workers Logs are disabled. The mobile telemetry route returns 204 without forwarding or storing submissions. Public OAuth information pages are under [site](site).
+The build archives the clean submodule and applies [relay infrastructure](patches/relay.patch), [unlimited tunnels](patches/unlimited.patch), [Clerk migration](patches/clerk-migration.patch), [PWA title bar](patches/pwa-titlebar.patch) and [Tailwind scan exclusions](patches/tailwind-scan.patch) in that order, plus the [self-host](self-host) Alchemy entry point and identity adapter. Only the relay Worker and the web app are patched: patches touch `infra/relay` and `apps/web` only. The environment server (`apps/server`, package `t3`) is built from unmodified upstream and connects to this relay as-is; no server feature or transcription patch is applied. The Tailwind exclusions stop the generated checkout from scanning dependency symlinks and build output; the web build also limits its compiler workers. The stack keeps the existing Hyperdrive and Alchemy resource names, places the Worker in `aws:ap-south-1` and requires neither PlanetScale nor Axiom. Workers Logs are disabled. The mobile telemetry route returns 204 without forwarding or storing submissions. Public OAuth information pages are under [site](site).
 
-Voice live transcription uses the patched web app and, for OpenAI, a server built from the same patched source. Deploying the web image does not update connected environment servers. Servers that do not advertise OpenAI realtime support keep the after-recording mode; update the server on each environment to enable it. Local models use live transcription only when the selected model advertises native streaming.
+Deploying the web image does not update connected environment servers; update them from upstream separately. The server is pure upstream, so voice capabilities on each machine follow upstream's advertised capabilities and settings.
 
 ### Relay CPU and request isolation
 
@@ -114,8 +114,6 @@ docker compose up -d --no-deps --no-build web
 
 For a relay rollback, review database compatibility, select the previous pin and deploy the compatible Worker. Check `scripts/deploy-relay --dry-run --no-input` after preparing that pin. A web rollback leaves the Worker and database unchanged. Restore a database dump in isolation first, account for newer writes and follow [upstream account deletion recovery](t3code/docs/operations/02_connect-setup.md#account-deletion-webhook) before replacing live data.
 
-### OpenAI dictation
+### Voice transcription
 
-In Settings → Voice, choose OpenAI on a compatible environment. The key dialog accepts an optional API base URL such as `https://proxy.example.com/v1`. Use HTTPS or HTTP on loopback. Changing the endpoint requires a new key and affects everyone using OpenAI dictation on that environment. Audio and vocabulary hints go to that endpoint.
-
-Advanced → Models lets you add an ID, optional display name and supported modes. Choose a model separately for each mode on each environment. After recording posts a WAV to `/audio/transcriptions`. Live requires a compatible WebSocket at `/realtime?intent=transcription` with OpenAI transcription events. Selecting Live declares compatibility and does not convert a batch API into a streaming API.
+The environment server is unmodified upstream, so voice transcription follows upstream behavior exactly: the server advertises its own capabilities, models and settings, and the web app uses what the connected server offers. There is no deployment-level custom OpenAI base URL, custom model picker or Live-mode override; those were part of the removed server patches. To change dictation behavior on a machine, change that machine's upstream T3 Code settings.

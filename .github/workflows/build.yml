@@ -5,10 +5,6 @@ on:
       web_version:
         description: Existing deployment version for a web-only rebuild
         type: string
-      release:
-        description: Publish the Linux x64 CLI
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -34,17 +30,16 @@ jobs:
           tag=$(git -C t3code ls-remote --tags origin | awk -v pin="$pin" '$1==pin && $2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+(\^\{\})?$/ {sub(/\^\{\}$/, "", $2); print $2}')
           if [[ -n "$tag" ]]; then git -C t3code fetch --depth=1 origin "$tag:$tag"; fi
           scripts/prepare-upstream
-      - name: Build web and CLI
+      - name: Build web
         env:
           WEB_VERSION: ${{ inputs.web_version }}
-          RELEASE: ${{ inputs.release }}
         run: |
           docker run --rm --memory=8g --memory-swap=8g \
             -v "$PWD:/src" -w /src/.upstream \
             -e VITE_HOSTED_APP_URL -e VITE_T3CODE_RELAY_URL \
             -e VITE_CLERK_PUBLISHABLE_KEY -e VITE_CLERK_JWT_TEMPLATE \
-            -e VITE_CLERK_CLI_OAUTH_CLIENT_ID -e GITHUB_RUN_NUMBER -e WEB_VERSION -e RELEASE \
-            node:26.14.0-bookworm bash ../scripts/build-release
+            -e VITE_CLERK_CLI_OAUTH_CLIENT_ID -e WEB_VERSION \
+            node:26.14.0-bookworm bash ../scripts/build-web
       - name: Package web image
         run: |
           sudo systemctl set-property --runtime docker.service MemoryMax=4G MemorySwapMax=0
@@ -56,27 +51,3 @@ jobs:
         with:
           name: web-${{ github.sha }}
           path: web.tar.gz
-      - uses: actions/upload-artifact@v4
-        if: inputs.release
-        with:
-          name: cli
-          path: release/*
-  publish:
-    needs: build
-    if: inputs.release && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: cli
-      - name: Publish Linux x64 CLI
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sha256sum -c SHA256SUMS
-          version=$(cat version)
-          gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "T3 Code $version" --notes "Patched web and server with live transcription. Linux x64, glibc with libatomic.so.1. Uses the upstream native runtime dependencies." \
-            SHA256SUMS "t3-$version-linux-x64.tar.gz"
