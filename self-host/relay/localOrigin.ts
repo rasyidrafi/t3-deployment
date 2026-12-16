@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as PgClient from "@effect/sql-pg/PgClient";
-import { RelayApi, RelayClientAuth } from "@t3tools/contracts/relay";
+import { RelayApi, RelayClientAuth, RelayDpopClientAuth } from "@t3tools/contracts/relay";
 import { isNotNull, isNull, or } from "drizzle-orm";
 import * as PgDrizzle from "drizzle-orm/effect-postgres";
 import * as Effect from "effect/Effect";
@@ -23,14 +23,18 @@ import * as AgentActivityRows from "./agentActivity/AgentActivityRows.ts";
 import * as DeliveryAttempts from "./agentActivity/DeliveryAttempts.ts";
 import * as Devices from "./agentActivity/Devices.ts";
 import * as LiveActivities from "./agentActivity/LiveActivities.ts";
+import * as MobileRegistrations from "./agentActivity/MobileRegistrations.ts";
+import * as DpopProofs from "./auth/DpopProofs.ts";
 import * as RelayConfiguration from "./Config.ts";
 import * as RelayDb from "./db.ts";
 import * as EnvironmentCredentials from "./environments/EnvironmentCredentials.ts";
 import * as EnvironmentLinks from "./environments/EnvironmentLinks.ts";
 import * as HostRequests from "./environments/HostRequests.ts";
+import * as ManagedTunnelLimits from "./environments/ManagedTunnelLimits.ts";
 import * as RelayHttpApi from "./http/Api.ts";
 import { relayAccountDeletions } from "./persistence/schema.ts";
 import * as RelayRuntime from "./runtime.ts";
+import * as T3ChatAccounts from "./t3chat/T3ChatAccounts.ts";
 
 const required = (name: string): string => {
   const value = process.env[name];
@@ -46,6 +50,7 @@ const accounts = accountIds(process.env.RELAY_CLERK_ACCOUNT_IDS ?? "");
 const layerDb = Layer.effect(RelayDb.RelayDb, PgDrizzle.makeWithDefaults()).pipe(
   Layer.provide(PgClient.layer({ url: Redacted.make(required("RELAY_DB_URL")) })),
 );
+const t3ChatSecret = process.env.T3CHAT_LINK_SECRET;
 const configuration = RelayConfiguration.layer({
   relayIssuer: issuer.origin,
   apns: null,
@@ -57,6 +62,14 @@ const configuration = RelayConfiguration.layer({
   cloudMintPublicKey: required("RELAY_MINT_PUBLIC_KEY"),
   managedEndpointBaseDomain: required("RELAY_TUNNEL_ZONE_NAME"),
   managedEndpointNamespace: "prod",
+  ...(t3ChatSecret?.trim()
+    ? {
+        t3Chat: {
+          baseUrl: process.env.T3CHAT_URL ?? "https://t3.chat",
+          linkSecret: Redacted.make(t3ChatSecret),
+        },
+      }
+    : {}),
 });
 
 const api = HttpApi.make("RelayApi")
@@ -66,12 +79,49 @@ const api = HttpApi.make("RelayApi")
   .add(
     HttpApiGroup.make("client")
       .add(RelayApi.groups.client.endpoints.listEnvironments)
+      .add(RelayApi.groups.client.endpoints.listHostRequests)
+      .add(RelayApi.groups.client.endpoints.listDevices)
+      .add(RelayApi.groups.client.endpoints.listDevicesV2)
+      .add(RelayApi.groups.client.endpoints.getT3ChatLink)
       .middleware(RelayClientAuth),
+  )
+  .add(
+    HttpApiGroup.make("mobile")
+      .add(RelayApi.groups.mobile.endpoints.getAgentActivitySnapshot)
+      .middleware(RelayDpopClientAuth),
   );
-const client = HttpApiBuilder.group(api, "client", (handlers) =>
-  Effect.map(EnvironmentLinks.EnvironmentLinks, (links) =>
-    handlers.handle("listEnvironments", RelayHttpApi.listEnvironmentsHandler(links)),
-  ),
+const client = HttpApiBuilder.group(
+  api,
+  "client",
+  Effect.fnUntraced(function* (handlers) {
+    const links = yield* EnvironmentLinks.EnvironmentLinks;
+    const store = yield* HostRequests.HostRequestStore;
+    const addresses = yield* HostRequests.AccountAddresses;
+    const devices = yield* Devices.Devices;
+    const chat = yield* T3ChatAccounts.T3ChatAccounts;
+    const tunnelLimits = yield* ManagedTunnelLimits.ManagedTunnelLimits;
+    return handlers
+      .handle("listEnvironments", RelayHttpApi.listEnvironmentsHandler(links))
+      .handle(
+        "listHostRequests",
+        RelayHttpApi.listHostRequestsHandler(HostRequests.listHostRequests(store, addresses)),
+      )
+      .handle("listDevices", RelayHttpApi.listDevicesHandler(devices))
+      .handle("listDevicesV2", RelayHttpApi.listDevicesV2Handler(devices))
+      .handle("getT3ChatLink", RelayHttpApi.getT3ChatLinkHandler(chat, tunnelLimits));
+  }),
+);
+const mobile = HttpApiBuilder.group(
+  api,
+  "mobile",
+  Effect.fnUntraced(function* (handlers) {
+    const rows = yield* AgentActivityRows.AgentActivityRows;
+    const proofs = yield* DpopProofs.DpopProofReplay;
+    return handlers.handle(
+      "getAgentActivitySnapshot",
+      RelayHttpApi.activitySnapshotHandler(MobileRegistrations.getAgentActivitySnapshot(rows), proofs),
+    );
+  }),
 );
 
 // The original Cron Trigger still handles Cloudflare-dependent work. Check for
@@ -104,6 +154,8 @@ const services = Layer.mergeAll(
   EnvironmentCredentials.layer,
   EnvironmentLinks.layer,
   HostRequests.layerStore,
+  HostRequests.layerAccountAddresses,
+  ManagedTunnelLimits.layer.pipe(Layer.provideMerge(T3ChatAccounts.layer)),
   accounts.bearer,
   accounts.dpop,
 ).pipe(
@@ -120,6 +172,7 @@ const routes = Layer.merge(
       RelayHttpApi.layerTokenApi,
       RelayHttpApi.layerDpopClientApi,
       client,
+      mobile,
     ]),
     Layer.provide([Etag.layerWeak, RelayRuntime.layerHttpPlatformNotSupported, RelayHttpApi.layerCors]),
     HttpRouter.provideRequest(services),

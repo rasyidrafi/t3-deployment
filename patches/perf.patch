@@ -62,6 +62,53 @@ index 612cc0e0..62e6853b 100644
      };
    }, [shouldRefreshWhileEmpty]);
  
+diff --git a/infra/relay/src/agentActivity/MobileRegistrations.ts b/infra/relay/src/agentActivity/MobileRegistrations.ts
+index d7bdfe8..4175221 100644
+--- a/infra/relay/src/agentActivity/MobileRegistrations.ts
++++ b/infra/relay/src/agentActivity/MobileRegistrations.ts
+@@ -44,6 +44,21 @@ export class MobileRegistrations extends Context.Service<
+   }
+ >()("t3code-relay/agentActivity/MobileRegistrations") {}
+ 
++export const getAgentActivitySnapshot = (
++  rows: AgentActivityRows.AgentActivityRows["Service"],
++): MobileRegistrations["Service"]["getAgentActivitySnapshot"] =>
++  Effect.fn("relay.mobile_registrations.get_agent_activity_snapshot")(function* ({ userId }) {
++    const activeStates = yield* rows.listForUser({ userId });
++    const now = yield* DateTime.now;
++    return {
++      aggregate: makeAggregateState({
++        activeStates,
++        terminalState: null,
++        nowMs: now.epochMilliseconds,
++      }),
++    };
++  });
++
+ const make = Effect.gen(function* () {
+   const rows = yield* AgentActivityRows.AgentActivityRows;
+   const devices = yield* Devices.Devices;
+@@ -94,19 +109,7 @@ const make = Effect.gen(function* () {
+         return { ok: true as const };
+       },
+     ),
+-    getAgentActivitySnapshot: Effect.fn("relay.mobile_registrations.get_agent_activity_snapshot")(
+-      function* (input) {
+-        const activeStates = yield* rows.listForUser({ userId: input.userId });
+-        const now = yield* DateTime.now;
+-        return {
+-          aggregate: makeAggregateState({
+-            activeStates,
+-            terminalState: null,
+-            nowMs: now.epochMilliseconds,
+-          }),
+-        };
+-      },
+-    ),
++    getAgentActivitySnapshot: getAgentActivitySnapshot(rows),
+     unregisterDevice: Effect.fn("relay.mobile_registrations.unregister_device")(function* (input) {
+       yield* Effect.annotateCurrentSpan({
+         "relay.mobile.device_id": input.deviceId,
 diff --git a/infra/relay/src/auth/DpopEnvironmentAccess.test.ts b/infra/relay/src/auth/DpopEnvironmentAccess.test.ts
 new file mode 100644
 index 0000000..88798f4
@@ -806,10 +853,10 @@ index 625ce46c..1687d671 100644
          Effect.mapError(
            (cause) =>
 diff --git a/infra/relay/src/environments/HostRequests.ts b/infra/relay/src/environments/HostRequests.ts
-index cec04f8..556248c 100644
+index cec04f8..c68534c 100644
 --- a/infra/relay/src/environments/HostRequests.ts
 +++ b/infra/relay/src/environments/HostRequests.ts
-@@ -423,6 +423,14 @@ export class HostRequests extends Context.Service<
+@@ -423,6 +423,24 @@ export class HostRequests extends Context.Service<
  const decodeCreatePayload = Schema.decodeUnknownEffect(RelayHostRequestCreateProofPayload);
  const decodeLinkPayload = Schema.decodeUnknownEffect(RelayEnvironmentLinkProofPayload);
  
@@ -821,10 +868,35 @@ index cec04f8..556248c 100644
 +  );
 +}).pipe(Effect.withSpan("relay.host_requests.prune_expired"));
 +
++export const listHostRequests = (
++  store: HostRequestStore["Service"],
++  addresses: AccountAddresses["Service"],
++): HostRequests["Service"]["list"] =>
++  Effect.fn("relay.host_requests.list")(function* (userId) {
++    const now = DateTime.formatIso(yield* DateTime.now);
++    const rows = yield* store.listActive(yield* addresses.verifiedDigests(userId), now);
++    return rows.map((row) => toClientRecord(row, now));
++  });
++
  const make = Effect.gen(function* () {
    const store = yield* HostRequestStore;
    const addresses = yield* AccountAddresses;
-@@ -724,11 +732,8 @@ const make = Effect.gen(function* () {
+@@ -673,14 +691,6 @@ const make = Effect.gen(function* () {
+     },
+   );
+ 
+-  const list: HostRequests["Service"]["list"] = Effect.fn("relay.host_requests.list")(
+-    function* (userId) {
+-      const now = yield* nowIso;
+-      const rows = yield* store.listActive(yield* addresses.verifiedDigests(userId), now);
+-      return rows.map((row) => toClientRecord(row, now));
+-    },
+-  );
+-
+   const approve: HostRequests["Service"]["approve"] = Effect.fn("relay.host_requests.approve")(
+     function* (input) {
+       const row = yield* getOwned(input.userId, input.requestId);
+@@ -724,14 +734,20 @@ const make = Effect.gen(function* () {
      },
    );
  
@@ -837,9 +909,22 @@ index cec04f8..556248c 100644
 +    Effect.provideService(HostRequestStore, store),
    );
  
-   return HostRequests.of({ create, poll, cancel, link, list, approve, reject, pruneExpired });
+-  return HostRequests.of({ create, poll, cancel, link, list, approve, reject, pruneExpired });
++  return HostRequests.of({
++    create,
++    poll,
++    cancel,
++    link,
++    list: listHostRequests(store, addresses),
++    approve,
++    reject,
++    pruneExpired,
++  });
+ });
+ 
+ export const layer = Layer.effect(HostRequests, make);
 diff --git a/infra/relay/src/http/Api.ts b/infra/relay/src/http/Api.ts
-index b57593d..807426e 100644
+index b57593d..75aae57 100644
 --- a/infra/relay/src/http/Api.ts
 +++ b/infra/relay/src/http/Api.ts
 @@ -31,6 +31,7 @@ import {
@@ -949,7 +1034,43 @@ index b57593d..807426e 100644
  export const layerHealthApi = HttpApiBuilder.group(
    RelayApi,
    "health",
-@@ -1055,6 +1061,12 @@ export const layerHostEnrollmentApi = HttpApiBuilder.group(
+@@ -757,6 +763,19 @@ export const recoverEnvironmentTunnelRecord = Effect.fn(
+   };
+ });
+ 
++export const activitySnapshotHandler = (
++  snapshot: MobileRegistrations.MobileRegistrations["Service"]["getAgentActivitySnapshot"],
++  proofs: DpopProofs.DpopProofReplay["Service"],
++) =>
++  Effect.fn("relay.api.mobile.getAgentActivitySnapshot")(function* () {
++    const { userId, token } = yield* RelayClientPrincipal;
++    const proofKeyThumbprint = yield* requireDpopPrincipalScope("mobile:registration");
++    yield* requireDpopThumbprint(proofKeyThumbprint, {
++      expectedAccessToken: token,
++    }).pipe(Effect.provideService(DpopProofs.DpopProofReplay, proofs));
++    return yield* snapshot({ userId });
++  }, mapRelayCommonApiErrors("invalid_dpop"));
++
+ export const layerMobileApi = HttpApiBuilder.group(
+   RelayApi,
+   "mobile",
+@@ -800,14 +819,7 @@ export const layerMobileApi = HttpApiBuilder.group(
+       )
+       .handle(
+         "getAgentActivitySnapshot",
+-        Effect.fn("relay.api.mobile.getAgentActivitySnapshot")(function* () {
+-          const { userId, token } = yield* RelayClientPrincipal;
+-          const proofKeyThumbprint = yield* requireDpopPrincipalScope("mobile:registration");
+-          yield* requireDpopThumbprint(proofKeyThumbprint, {
+-            expectedAccessToken: token,
+-          }).pipe(Effect.provideService(DpopProofs.DpopProofReplay, dpopProofs));
+-          return yield* registrations.getAgentActivitySnapshot({ userId });
+-        }, mapRelayCommonApiErrors("invalid_dpop")),
++        activitySnapshotHandler(registrations.getAgentActivitySnapshot, dpopProofs),
+       )
+       .handle(
+         "unregisterDevice",
+@@ -1055,6 +1067,65 @@ export const layerHostEnrollmentApi = HttpApiBuilder.group(
    }),
  );
  
@@ -959,10 +1080,82 @@ index b57593d..807426e 100644
 +    return { environments: yield* links.listForUser({ userId }) };
 +  }, mapRelayCommonApiErrors("not_authorized"));
 +
++export const listHostRequestsHandler = (list: HostRequests.HostRequests["Service"]["list"]) =>
++  Effect.fn("relay.api.client.listHostRequests")(
++    function* () {
++      const { userId } = yield* RelayClientPrincipal;
++      return { requests: yield* list(userId) };
++    },
++    mapErrorTags(clientHostRequestErrorCases),
++    mapRelayCommonApiErrors("not_authorized"),
++  );
++
++export const listDevicesHandler = (devices: Devices.Devices["Service"]) =>
++  Effect.fn("relay.api.client.listDevices")(function* () {
++    yield* appendRelayCredentialResponseHeaders;
++    const { userId } = yield* RelayClientPrincipal;
++    const registered = yield* devices.listForUser({ userId });
++    return {
++      devices: registered.flatMap((device) =>
++        device.platform === "ios" && device.iosMajorVersion !== null
++          ? [{ ...device, platform: "ios" as const, iosMajorVersion: device.iosMajorVersion }]
++          : [],
++      ),
++    };
++  }, mapRelayCommonApiErrors("not_authorized"));
++
++export const listDevicesV2Handler = (devices: Devices.Devices["Service"]) =>
++  Effect.fn("relay.api.client.listDevicesV2")(function* () {
++    yield* appendRelayCredentialResponseHeaders;
++    const { userId } = yield* RelayClientPrincipal;
++    return { devices: yield* devices.listForUser({ userId }) };
++  }, mapRelayCommonApiErrors("not_authorized"));
++
++export const getT3ChatLinkHandler = (
++  t3Chat: T3ChatAccounts.T3ChatAccounts["Service"],
++  tunnelLimits: ManagedTunnelLimits.ManagedTunnelLimits["Service"],
++) =>
++  Effect.fn("relay.api.client.getT3ChatLink")(function* () {
++    yield* appendRelayCredentialResponseHeaders;
++    const { userId } = yield* RelayClientPrincipal;
++    const link = t3Chat.available
++      ? yield* t3Chat
++          .getLink({ userId })
++          .pipe(Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")))
++      : null;
++    const maxTunnelsOverride = yield* tunnelLimits
++      .getOverride({ userId })
++      .pipe(Effect.catch(() => relayInternalErrorResponse("internal_error")));
++    return {
++      available: t3Chat.available,
++      link,
++      ...(maxTunnelsOverride === null ? {} : { maxTunnelsOverride }),
++    };
++  }, mapRelayCommonApiErrors("not_authorized"));
++
  export const layerClientApi = HttpApiBuilder.group(
    RelayApi,
    "client",
-@@ -1107,14 +1119,7 @@ export const layerClientApi = HttpApiBuilder.group(
+@@ -1070,17 +1141,7 @@ export const layerClientApi = HttpApiBuilder.group(
+     const tunnelLimits = yield* ManagedTunnelLimits.ManagedTunnelLimits;
+     const hostRequests = yield* HostRequests.HostRequests;
+     return handlers
+-      .handle(
+-        "listHostRequests",
+-        Effect.fn("relay.api.client.listHostRequests")(
+-          function* () {
+-            const { userId } = yield* RelayClientPrincipal;
+-            return { requests: yield* hostRequests.list(userId) };
+-          },
+-          mapErrorTags(clientHostRequestErrorCases),
+-          mapRelayCommonApiErrors("not_authorized"),
+-        ),
+-      )
++      .handle("listHostRequests", listHostRequestsHandler(hostRequests.list))
+       .handle(
+         "approveHostRequest",
+         Effect.fn("relay.api.client.approveHostRequest")(
+@@ -1107,37 +1168,9 @@ export const layerClientApi = HttpApiBuilder.group(
            mapRelayCommonApiErrors("not_authorized"),
          ),
        )
@@ -974,11 +1167,64 @@ index b57593d..807426e 100644
 -          return { environments };
 -        }, mapRelayCommonApiErrors("not_authorized")),
 -      )
+-      .handle(
+-        "listDevices",
+-        Effect.fn("relay.api.client.listDevices")(function* () {
+-          yield* appendRelayCredentialResponseHeaders;
+-          const { userId } = yield* RelayClientPrincipal;
+-          const registered = yield* devices.listForUser({ userId });
+-          return {
+-            devices: registered.flatMap((device) =>
+-              device.platform === "ios" && device.iosMajorVersion !== null
+-                ? [{ ...device, platform: "ios" as const, iosMajorVersion: device.iosMajorVersion }]
+-                : [],
+-            ),
+-          };
+-        }, mapRelayCommonApiErrors("not_authorized")),
+-      )
+-      .handle(
+-        "listDevicesV2",
+-        Effect.fn("relay.api.client.listDevicesV2")(function* () {
+-          yield* appendRelayCredentialResponseHeaders;
+-          const { userId } = yield* RelayClientPrincipal;
+-          return { devices: yield* devices.listForUser({ userId }) };
+-        }, mapRelayCommonApiErrors("not_authorized")),
+-      )
 +      .handle("listEnvironments", listEnvironmentsHandler(links))
++      .handle("listDevices", listDevicesHandler(devices))
++      .handle("listDevicesV2", listDevicesV2Handler(devices))
        .handle(
-         "listDevices",
-         Effect.fn("relay.api.client.listDevices")(function* () {
-@@ -1343,13 +1348,15 @@ export const layerDpopClientApi = HttpApiBuilder.group(
+         "linkEnvironment",
+         Effect.fn("relay.api.client.linkEnvironment")(
+@@ -1216,26 +1249,7 @@ export const layerClientApi = HttpApiBuilder.group(
+           return { ok: released };
+         }, mapRelayCommonApiErrors("not_authorized")),
+       )
+-      .handle(
+-        "getT3ChatLink",
+-        Effect.fn("relay.api.client.getT3ChatLink")(function* () {
+-          yield* appendRelayCredentialResponseHeaders;
+-          const { userId } = yield* RelayClientPrincipal;
+-          const link = t3Chat.available
+-            ? yield* t3Chat
+-                .getLink({ userId })
+-                .pipe(Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")))
+-            : null;
+-          const maxTunnelsOverride = yield* tunnelLimits
+-            .getOverride({ userId })
+-            .pipe(Effect.catch(() => relayInternalErrorResponse("internal_error")));
+-          return {
+-            available: t3Chat.available,
+-            link,
+-            ...(maxTunnelsOverride === null ? {} : { maxTunnelsOverride }),
+-          };
+-        }, mapRelayCommonApiErrors("not_authorized")),
+-      )
++      .handle("getT3ChatLink", getT3ChatLinkHandler(t3Chat, tunnelLimits))
+       .handle(
+         "createT3ChatLinkRequest",
+         Effect.fn("relay.api.client.createT3ChatLinkRequest")(function* () {
+@@ -1343,13 +1357,15 @@ export const layerDpopClientApi = HttpApiBuilder.group(
              if (!requestedThumbprint || requestedThumbprint !== proofKeyThumbprint) {
                return yield* new HttpApiError.Unauthorized({});
              }
@@ -998,7 +1244,7 @@ index b57593d..807426e 100644
                ...(payload.deviceId ? { deviceId: payload.deviceId } : {}),
              });
            },
-@@ -1390,13 +1397,14 @@ export const layerDpopClientApi = HttpApiBuilder.group(
+@@ -1390,13 +1406,14 @@ export const layerDpopClientApi = HttpApiBuilder.group(
              const { params } = args;
              const { userId, token } = yield* RelayClientPrincipal;
              const proofKeyThumbprint = yield* requireDpopPrincipalScope("environment:status");
@@ -1016,7 +1262,7 @@ index b57593d..807426e 100644
            },
            mapRelayCommonApiErrors("invalid_dpop"),
            mapErrorTags({
-@@ -1994,24 +2002,31 @@ const requireDpopPrincipalScope = Effect.fn("relay.api.require_dpop_principal_sc
+@@ -1994,24 +2011,31 @@ const requireDpopPrincipalScope = Effect.fn("relay.api.require_dpop_principal_sc
    return principal.proofKeyThumbprint;
  });
  
@@ -1056,7 +1302,7 @@ index b57593d..807426e 100644
      expectedThumbprint,
      ...(options?.expectedAccessToken ? { expectedAccessToken: options.expectedAccessToken } : {}),
    });
-@@ -2020,18 +2035,10 @@ const requireDpopThumbprint = Effect.fn("relay.api.require_dpop_thumbprint")(fun
+@@ -2020,18 +2044,10 @@ const requireDpopThumbprint = Effect.fn("relay.api.require_dpop_thumbprint")(fun
  const requireDpopProof = Effect.fn("relay.api.require_dpop_proof")(function* (options?: {
    readonly expectedAccessToken?: string;
  }) {
@@ -1079,10 +1325,10 @@ index b57593d..807426e 100644
  });
 diff --git a/infra/relay/src/http/fastLane.test.ts b/infra/relay/src/http/fastLane.test.ts
 new file mode 100644
-index 0000000..30fb2c1
+index 0000000..bcd6ac3
 --- /dev/null
 +++ b/infra/relay/src/http/fastLane.test.ts
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,75 @@
 +import { afterEach, expect, it, vi } from "vite-plus/test";
 +
 +import { relayPublicMetadata } from "./Api.ts";
@@ -1110,7 +1356,8 @@ index 0000000..30fb2c1
 +  const root = await worker.fetch(new Request(issuer));
 +  expect(root.status).toBe(302);
 +  expect(root.headers.get("location")).toBe("/docs");
-+  expect(await (await worker.fetch(new Request(issuer + "/v1/client/devices"))).text()).toBe("worker");
++  const write = new Request(issuer + "/v1/client/t3chat-link-requests", { method: "POST" });
++  expect(await (await worker.fetch(write)).text()).toBe("worker");
 +});
 +
 +it("forwards only supported application paths with the public credentials and private hop key", async () => {
@@ -1132,7 +1379,8 @@ index 0000000..30fb2c1
 +  expect(new Headers(init?.headers).get("x-t3-relay-origin-path")).toBe(path);
 +  expect(new Headers(init?.headers).get("authorization")).toBe("DPoP test-token");
 +  expect(new Headers(init?.headers).get("dpop")).toBe("proof");
-+  expect(await (await worker.fetch(new Request(issuer + "/v1/client/devices"))).text()).toBe("worker");
++  const write = new Request(issuer + "/v1/client/t3chat-link-requests", { method: "POST" });
++  expect(await (await worker.fetch(write)).text()).toBe("worker");
 +  expect(forward).toHaveBeenCalledTimes(1);
 +});
 +
@@ -1158,10 +1406,10 @@ index 0000000..30fb2c1
 +});
 diff --git a/infra/relay/src/http/fastLane.ts b/infra/relay/src/http/fastLane.ts
 new file mode 100644
-index 0000000..5481b89
+index 0000000..bd472f6
 --- /dev/null
 +++ b/infra/relay/src/http/fastLane.ts
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,157 @@
 +import type { relayPublicMetadata } from "./Api.ts";
 +
 +export const RELAY_CORS_OPTIONS = {
@@ -1238,12 +1486,21 @@ index 0000000..5481b89
 +// The edge still owns the public Relay API URL. Only these handlers have
 +// equivalents on the local origin, which verifies the original credentials.
 +const localEnvironmentOperation = /^\/v1\/environments\/[^/]+\/(?:status|connect)$/u;
++const localReadPaths = new Set([
++  "/health",
++  "/v1/environments",
++  "/v1/client/host-requests",
++  "/v1/client/devices",
++  "/v1/client/t3chat-link",
++  "/v1/mobile/agent-activity",
++  "/v2/client/devices",
++]);
 +
 +function isLocalRelayRequest(request: Request) {
 +  const { pathname } = new URL(request.url);
 +  return (
 +    ((request.method === "GET" || request.method === "HEAD") &&
-+      (pathname === "/health" || pathname === "/v1/environments")) ||
++      localReadPaths.has(pathname)) ||
 +    (request.method === "POST" &&
 +      (pathname === "/v1/client/dpop-token" || localEnvironmentOperation.test(pathname)))
 +  );

@@ -52,6 +52,9 @@ const optionalEdgeWork = relay.APNS_ENABLED !== "false" ||
   );
 settings.RELAY_EDGE_MAINTENANCE = String(optionalEdgeWork);
 settings.RELAY_CLERK_ACCOUNT_IDS = relay.RELAY_CLERK_ACCOUNT_IDS ?? "";
+settings.RELAY_UNLIMITED_TUNNELS = relay.RELAY_UNLIMITED_TUNNELS ?? "";
+settings.T3CHAT_LINK_SECRET = relay.T3CHAT_LINK_SECRET ?? "";
+settings.T3CHAT_URL = relay.T3CHAT_URL ?? "https://t3.chat";
 writeFileSync(
   process.argv[2],
   Object.entries(settings).map(([key, value]) => `${key}=${JSON.stringify(value)}\n`).join(""),
