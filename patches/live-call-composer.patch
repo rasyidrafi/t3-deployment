@@ -1,0 +1,420 @@
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 02d8b32..59e0292 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -365,5 +365,4 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
+ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
+ import { resolveScrollToEndClearance } from "./composerFooterLayout";
+-import { ThreadCallControls } from "../threadLive/ThreadCallControls";
+ import { ChatHeader } from "./chat/ChatHeader";
+ import { useSideChat } from "./chat/useSideChat";
+@@ -4041,18 +4040,4 @@ export default function ChatView(props: ChatViewProps) {
+             {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
+             <ChatHeader
+-              callControls={
+-                isServerThread &&
+-                !isProviderSubagent &&
+-                activeThreadShell?.archivedAt === null &&
+-                !worktreeSetupBlocksSend &&
+-                threadHandoffSendBlockReason(activeThreadShell, messages) === null ? (
+-                  <ThreadCallControls
+-                    key={JSON.stringify([activeThread.environmentId, activeThread.id])}
+-                    environmentId={activeThread.environmentId}
+-                    threadId={activeThread.id}
+-                    projectId={activeThread.projectId}
+-                  />
+-                ) : null
+-              }
+               activeThreadEnvironmentId={activeThread.environmentId}
+               activeThreadId={activeThread.id}
+@@ -4338,4 +4323,13 @@ export default function ChatView(props: ChatViewProps) {
+                             {!composerMounted ? null : (
+                               <ChatComposer
++                                liveCallThreadId={
++                                  isServerThread &&
++                                  !isProviderSubagent &&
++                                  activeThreadShell?.archivedAt === null &&
++                                  !worktreeSetupBlocksSend &&
++                                  threadHandoffSendBlockReason(activeThreadShell, messages) === null
++                                    ? activeThread.id
++                                    : null
++                                }
+                                 canOperateThread={canOperateThread}
+                                 reportedModelSelection={reportedModelSelection}
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index bb2ad60..727a47f 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -148,4 +148,5 @@ import {
+ } from "./composerContextUndo";
+ import { ComposerBanner } from "./ComposerBanner";
++import { ThreadCallControls } from "../../threadLive/ThreadCallControls";
+ import { ReadAloudBar } from "./ReadAloudBar";
+ import { composerMainSurfaceClassName } from "./ComposerSurface";
+@@ -457,4 +458,5 @@ export interface ChatComposerHandle {
+ 
+ export interface ChatComposerProps {
++  liveCallThreadId?: ThreadId | null;
+   composerDraftTarget: ScopedThreadRef | DraftId;
+   environmentId: EnvironmentId;
+@@ -687,4 +689,5 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const gt = useGT();
+   const m = useMessages();
++  const [liveCallButtonHost, setLiveCallButtonHost] = useState<HTMLSpanElement | null>(null);
+   const {
+     composerDraftTarget,
+@@ -4519,4 +4522,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           <ComposerBannerStack items={shelfItems} />
+           <ReadAloudBar />
++          {props.liveCallThreadId && canOperateThread ? (
++            <ThreadCallControls
++              environmentId={environmentId}
++              threadId={props.liveCallThreadId}
++              buttonHost={liveCallButtonHost}
++              startDisabled={speechInput.state.phase !== "idle" || speechInput.busyElsewhere}
++            />
++          ) : null}
+           {showComposerTopDrawer ? (
+             <ComposerBanner.Attachment>
+@@ -4607,4 +4618,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                 </button>
+                 {collapsedComposerImagePreviews}
++                {props.liveCallThreadId && canOperateThread ? (
++                  <span className="contents" ref={setLiveCallButtonHost} />
++                ) : null}
+                 <CollapsedComposerStopAction
+                   key={`${environmentId}:${activeThreadId ?? "new"}`}
+@@ -4965,4 +4979,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                   >
+                     {speechControls}
++                    {!isComposerCollapsedMobile && props.liveCallThreadId && canOperateThread ? (
++                      <span className="contents" ref={setLiveCallButtonHost} />
++                    ) : null}
+                     <VoiceInputSetup
+                       environmentId={speechInput.transcriptionEnvironmentId}
+diff --git a/apps/web/src/components/chat/ChatHeader.tsx b/apps/web/src/components/chat/ChatHeader.tsx
+index ae1f569..c1f1adf 100644
+--- a/apps/web/src/components/chat/ChatHeader.tsx
++++ b/apps/web/src/components/chat/ChatHeader.tsx
+@@ -56,5 +56,4 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+ 
+ interface ChatHeaderProps {
+-  callControls?: React.ReactNode;
+   activeThreadEnvironmentId: EnvironmentId;
+   activeThreadId: ThreadId;
+@@ -83,5 +82,4 @@ function resolveRenameCommit(input: {
+ 
+ export const ChatHeader = memo(function ChatHeader({
+-  callControls,
+   activeThreadEnvironmentId,
+   activeThreadId,
+@@ -451,5 +449,4 @@ export const ChatHeader = memo(function ChatHeader({
+         </WorkspaceBreadcrumbItem>
+       </WorkspaceBreadcrumb>
+-      {callControls}
+       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+     </div>
+diff --git a/apps/web/src/threadLive/ThreadCallControls.browser.test.tsx b/apps/web/src/threadLive/ThreadCallControls.browser.test.tsx
+index ce249e9..5593470 100644
+--- a/apps/web/src/threadLive/ThreadCallControls.browser.test.tsx
++++ b/apps/web/src/threadLive/ThreadCallControls.browser.test.tsx
+@@ -1,3 +1,4 @@
+ import { ThreadId, type ThreadLiveStatus } from "@t3tools/contracts";
++import { useState } from "react";
+ import { expect, it, vi } from "vite-plus/test";
+ import { render } from "../../test/render";
+@@ -51,9 +52,25 @@ it("calls the current thread over an audio-only peer and releases the mic on han
+     },
+   };
++  function ComposerFixture() {
++    const [host, setHost] = useState<HTMLSpanElement | null>(null);
++    return (
++      <form>
++        <CallButtons threadId={threadId} rpc={rpc} buttonHost={host} destinationLabel="Bull" />
++        <footer>
++          <span ref={setHost} />
++        </footer>
++      </form>
++    );
++  }
+   try {
+-    await using screen = await render(<CallButtons threadId={threadId} rpc={rpc} />);
++    await using screen = await render(<ComposerFixture />);
+     await screen.getByRole("button", { name: "Start live call" }).click();
+     await expect.element(screen.getByRole("button", { name: "Mute microphone" })).toBeVisible();
+     expect(screen.getByText("Continuing this task", { exact: false }).elements()).toEqual([]);
++    await expect.element(screen.getByRole("status")).toHaveTextContent("Live call connected");
++    expect(
++      screen.container.querySelector('[data-slot="composer-banner-attachment"]'),
++    ).not.toBeNull();
++    expect(screen.getByRole("button", { name: "Start live call" }).elements()).toEqual([]);
+     expect(rpc.connected).toHaveBeenCalledExactlyOnceWith(key);
+     await screen.getByRole("button", { name: "Mute microphone" }).click();
+diff --git a/apps/web/src/threadLive/ThreadCallControls.tsx b/apps/web/src/threadLive/ThreadCallControls.tsx
+index 2baa8fd..3c1ccbf 100644
+--- a/apps/web/src/threadLive/ThreadCallControls.tsx
++++ b/apps/web/src/threadLive/ThreadCallControls.tsx
+@@ -1,5 +1,5 @@
+ import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
+ import { useAtomValue } from "@effect/atom-react";
+-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
++import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+ import { useGT } from "gt-react";
+ import {
+@@ -12,4 +12,8 @@ import {
+ } from "lucide-react";
+ import { useEffect, useRef, useState } from "react";
++import { createPortal } from "react-dom";
++import { ComposerBanner } from "../components/chat/ComposerBanner";
++import { Button } from "../components/ui/button";
++import { useEnvironment } from "../state/environments";
+ import { toastManager } from "../components/ui/toast";
+ import { serverEnvironment } from "../state/server";
+@@ -22,10 +26,14 @@ export function ThreadCallControls({
+   environmentId,
+   threadId,
++  buttonHost,
++  startDisabled,
+ }: {
+   environmentId: EnvironmentId;
+-  projectId: ProjectId | null;
+   threadId: ThreadId;
++  buttonHost: HTMLElement | null;
++  startDisabled: boolean;
+ }) {
+   const destination = useLiveCallDestination();
++  const destinationLabel = useEnvironment(destination)?.label;
+   const settings = useAtomValue(serverEnvironment.settingsValueAtom(destination ?? environmentId));
+   const liveCalls = settings?.liveCalls;
+@@ -39,4 +47,7 @@ export function ThreadCallControls({
+       key={JSON.stringify([environmentId, destination, threadId, owner])}
+       rpc={rpc}
++      buttonHost={buttonHost}
++      destinationLabel={destinationLabel}
++      startDisabled={startDisabled}
+       providerRpc={providerRpc ?? undefined}
+       threadId={threadId}
+@@ -48,7 +59,4 @@ export function ThreadCallControls({
+ }
+ 
+-const iconButton =
+-  "inline-flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-accent focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-ring";
+-
+ export function CallButtons({
+   rpc,
+@@ -56,4 +64,7 @@ export function CallButtons({
+   threadId,
+   transport = "sideband",
++  buttonHost,
++  destinationLabel,
++  startDisabled = false,
+ }: {
+   rpc: LiveRpc;
+@@ -61,8 +72,21 @@ export function CallButtons({
+   threadId: ThreadId;
+   transport?: "sideband" | "datachannel";
++  buttonHost: HTMLElement | null;
++  destinationLabel?: string | undefined;
++  startDisabled?: boolean;
+ }) {
+   const gt = useGT();
+   const [phase, setPhase] = useState<"connecting" | "active" | "reconnecting" | null>(null);
+   const [muted, setMuted] = useState(false);
++  const [connectedAt, setConnectedAt] = useState<number | null>(null);
++  const [elapsed, setElapsed] = useState(0);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keeps the visible call timer in sync with wall time.
++  useEffect(() => {
++    if (connectedAt === null) return;
++    const timer = window.setInterval(() => {
++      setElapsed(Math.floor((Date.now() - connectedAt) / 1000));
++    }, 1000);
++    return () => window.clearInterval(timer);
++  }, [connectedAt]);
+   const current = useRef<AbortController | null>(null);
+   const handle = useRef<Awaited<ReturnType<typeof startLiveCall>> | null>(null);
+@@ -81,8 +105,11 @@ export function CallButtons({
+     setPhase(null);
+     setMuted(false);
++    setConnectedAt(null);
++    setElapsed(0);
+   }
+ 
+   function start() {
+-    if (current.current) return;
++    if (current.current || startDisabled) return;
++    setPhase("connecting");
+     const controller = new AbortController();
+     current.current = controller;
+@@ -110,5 +137,11 @@ export function CallButtons({
+       signal,
+       onState: (state) => {
+-        if (!signal.aborted) setPhase(state);
++        if (!signal.aborted) {
++          setPhase(state);
++          if (state === "active") {
++            const now = Date.now();
++            setConnectedAt((previous) => previous ?? now);
++          }
++        }
+       },
+       onEnd: finish,
+@@ -119,4 +152,28 @@ export function CallButtons({
+   }
+ 
++  const startLabel = gt`Start live call`;
++  if (phase === null) {
++    return buttonHost
++      ? createPortal(
++          <SharedTooltipTrigger
++            label={startLabel}
++            render={
++              <Button
++                type="button"
++                variant="ghost-muted"
++                size="icon-sm"
++                aria-label={startLabel}
++                onClick={start}
++                disabled={startDisabled}
++              >
++                <PhoneIcon className="size-4" aria-hidden />
++              </Button>
++            }
++          />,
++          buttonHost,
++        )
++      : null;
++  }
++
+   const label =
+     phase === "connecting"
+@@ -124,75 +181,66 @@ export function CallButtons({
+       : phase === "reconnecting"
+         ? gt`Reconnecting…`
+-        : gt`Live call`;
++        : muted
++          ? gt`Microphone muted`
++          : gt`Live call connected`;
+   const muteLabel = muted ? gt`Unmute microphone` : gt`Mute microphone`;
+-  const startLabel = gt`Start live call`;
+-  const stopLabel = gt`End call`;
++  const duration = [Math.floor(elapsed / 60), elapsed % 60]
++    .map((value) => String(value).padStart(2, "0"))
++    .join(":");
+   return (
+-    <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
+-      {phase === null ? (
+-        <SharedTooltipTrigger
+-          label={startLabel}
+-          render={
+-            <button
+-              type="button"
+-              className={iconButton}
+-
+-              aria-label={startLabel}
+-              onClick={start}
+-            >
+-              <PhoneIcon className="size-4" aria-hidden />
+-            </button>
+-          }
+-        />
+-      ) : (
+-        <>
+-          <span role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground">
++    <ComposerBanner.Attachment>
++      <ComposerBanner.Root>
++        <ComposerBanner.Row>
++          <ComposerBanner.Icon>
+             {phase === "active" ? (
+-              <AudioLinesIcon className="size-4 text-success" aria-hidden />
++              <AudioLinesIcon className="text-success" />
+             ) : (
+-              <LoaderCircleIcon className="size-4 animate-spin" aria-hidden />
++              <LoaderCircleIcon className="animate-spin" />
+             )}
+-            <span className="max-sm:sr-only">{label}</span>
+-          </span>
+-          {phase !== "connecting" && (
+-            <SharedTooltipTrigger
+-              label={muteLabel}
+-              render={
+-                <button
+-                  type="button"
+-                  className={iconButton}
+-
+-                  aria-label={muteLabel}
+-                  onClick={() => {
+-                    handle.current?.setMuted(!muted);
+-                    setMuted(!muted);
+-                  }}
+-                >
+-                  {muted ? (
+-                    <MicOffIcon className="size-4 text-destructive" aria-hidden />
+-                  ) : (
+-                    <MicIcon className="size-4" aria-hidden />
+-                  )}
+-                </button>
+-              }
+-            />
+-          )}
+-          <SharedTooltipTrigger
+-            label={stopLabel}
+-            render={
+-              <button
++          </ComposerBanner.Icon>
++          <ComposerBanner.Content className="gap-1.5">
++            <span role="status" className="truncate font-medium">
++              {label}
++            </span>
++            {destinationLabel ? (
++              <span className="hidden truncate text-muted-foreground @min-[320px]:inline">
++                · {gt`via ${{ destination: destinationLabel }}`}
++              </span>
++            ) : null}
++            {connectedAt !== null ? (
++              <span className="shrink-0 tabular-nums text-muted-foreground">· {duration}</span>
++            ) : null}
++          </ComposerBanner.Content>
++          <ComposerBanner.Actions className="flex-nowrap">
++            {phase === "active" ? (
++              <Button
+                 type="button"
+-                className="inline-flex size-8 items-center justify-center rounded-full bg-destructive text-white hover:bg-destructive/90"
+-
+-                aria-label={stopLabel}
+-                onClick={end}
++                variant="ghost"
++                size="xs"
++                aria-label={muteLabel}
++                aria-pressed={muted}
++                onClick={() => {
++                  handle.current?.setMuted(!muted);
++                  setMuted(!muted);
++                }}
+               >
+-                <PhoneOffIcon className="size-4" aria-hidden />
+-              </button>
+-            }
+-          />
+-        </>
+-      )}
+-    </div>
++                {muted ? <MicOffIcon aria-hidden /> : <MicIcon aria-hidden />}
++                <span className="hidden @min-[320px]:inline">{muted ? gt`Unmute` : gt`Mute`}</span>
++              </Button>
++            ) : null}
++            <Button
++              type="button"
++              variant="ghost-destructive"
++              size="xs"
++              aria-label={gt`End call`}
++              onClick={end}
++            >
++              <PhoneOffIcon aria-hidden />
++              <span className="hidden @min-[320px]:inline">{gt`End call`}</span>
++            </Button>
++          </ComposerBanner.Actions>
++        </ComposerBanner.Row>
++      </ComposerBanner.Root>
++    </ComposerBanner.Attachment>
+   );
+ }
