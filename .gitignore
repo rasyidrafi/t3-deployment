@@ -10,3 +10,6 @@ tunnel.env
 web-dist/
 release/
 web.tar.gz
+
+# 100x audit scratch dirs (untracked artifacts, not source)
+.100x-*/

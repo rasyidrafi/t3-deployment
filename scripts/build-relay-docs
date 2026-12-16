@@ -19,11 +19,12 @@ try {
   if (!result.ok || !html.includes("Scalar.createApiReference") || !spec.paths["/health"]) {
     throw new Error("Unexpected relay documentation output");
   }
-  // Only these files may be exposed by the public asset binding.
+  // Only these files may be exposed by the public asset binding. Livez checks asset delivery.
   const dir = "relay-public";
   const files = new Map([
     ["docs.html", html],
     ["openapi.json", JSON.stringify(spec)],
+    ["livez.json", JSON.stringify({ ok: true, service: "relay-assets" })],
     ["_headers", "/*\n  Access-Control-Allow-Origin: *\n  Access-Control-Expose-Headers: traceparent,www-authenticate\n"],
   ]);
   mkdirSync(dir, { recursive: true });

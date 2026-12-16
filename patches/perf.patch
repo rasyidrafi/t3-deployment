@@ -1,0 +1,973 @@
+diff --git a/apps/web/src/components/cloud/CloudEnvironmentConnectList.tsx b/apps/web/src/components/cloud/CloudEnvironmentConnectList.tsx
+index 612cc0e0..62e6853b 100644
+--- a/apps/web/src/components/cloud/CloudEnvironmentConnectList.tsx
++++ b/apps/web/src/components/cloud/CloudEnvironmentConnectList.tsx
+@@ -48,7 +48,11 @@ import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
+ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+ import { presentSavedCloudEnvironmentConnection } from "./cloudEnvironmentConnectionPresentation";
+ 
+-const EMPTY_DISCOVERY_REFRESH_INTERVAL_MS = 5_000;
++function emptyDiscoveryRefreshDelayMs(elapsedMs: number): number {
++  if (elapsedMs < 60_000) return 5_000;
++  if (elapsedMs < 5 * 60_000) return 30_000;
++  return 5 * 60_000;
++}
+ 
+ function discoveredCompatibilityError(
+   status: Option.Option<RelayEnvironmentStatusResponse> | undefined,
+@@ -225,17 +229,19 @@ export function CloudEnvironmentConnectRows({
+   const shouldRefreshWhileEmpty =
+     refreshWhileEmpty && visibleEnvironments.length === 0 && !environmentsState.offline;
+ 
+-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls relay discovery on a timer, focus and visibility change while no machine is found
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polling backs off while waiting for a machine
+   useEffect(() => {
+     if (!shouldRefreshWhileEmpty) return;
+     let timer: ReturnType<typeof setTimeout> | undefined;
+     let disposed = false;
+     let pending = false;
++    const startedAt = performance.now();
+     const visible = () => document.visibilityState === "visible";
+     const schedule = () => {
+       clearTimeout(timer);
+-      if (!disposed && visible()) {
+-        timer = setTimeout(() => void refresh(), EMPTY_DISCOVERY_REFRESH_INTERVAL_MS);
++      if (!disposed && !pending && visible()) {
++        const delay = emptyDiscoveryRefreshDelayMs(performance.now() - startedAt);
++        timer = setTimeout(() => void refresh(), delay);
+       }
+     };
+     const refresh = async () => {
+@@ -246,20 +252,13 @@ export function CloudEnvironmentConnectRows({
+       pending = false;
+       schedule();
+     };
+-    const onFocus = () => void refresh();
+-    const onVisibilityChange = () => {
+-      clearTimeout(timer);
+-      if (visible()) void refresh();
+-    };
+-
++    // The connection runtime already refreshes on focus and foreground.
+     schedule();
+-    window.addEventListener("focus", onFocus);
+-    document.addEventListener("visibilitychange", onVisibilityChange);
++    document.addEventListener("visibilitychange", schedule);
+     return () => {
+       disposed = true;
+       clearTimeout(timer);
+-      window.removeEventListener("focus", onFocus);
+-      document.removeEventListener("visibilitychange", onVisibilityChange);
++      document.removeEventListener("visibilitychange", schedule);
+     };
+   }, [shouldRefreshWhileEmpty]);
+ 
+diff --git a/infra/relay/src/auth/DpopProofs.ts b/infra/relay/src/auth/DpopProofs.ts
+index 53841035..3d35140e 100644
+--- a/infra/relay/src/auth/DpopProofs.ts
++++ b/infra/relay/src/auth/DpopProofs.ts
+@@ -8,7 +8,7 @@ import { lt } from "drizzle-orm";
+ import {
+   DPOP_MAX_CLOCK_SKEW_SECONDS,
+   DpopVerificationFailureCode,
+-  verifyDpopProof,
++  verifyDpopProofWebCrypto,
+ } from "@t3tools/shared/dpop";
+ import * as RelayDb from "../db.ts";
+ import { relayDpopProofs } from "../persistence/schema.ts";
+@@ -108,14 +108,16 @@ const make = Effect.gen(function* () {
+       "relay.dpop.expected_thumbprint_present": input.expectedThumbprint !== undefined,
+       "relay.dpop.expected_access_token_present": input.expectedAccessToken !== undefined,
+     });
+-    const result = verifyDpopProof({
+-      proof: input.proof,
+-      method: input.method,
+-      url: input.url,
+-      nowEpochSeconds: Math.floor(input.now.epochMilliseconds / 1_000),
+-      ...(input.expectedThumbprint ? { expectedThumbprint: input.expectedThumbprint } : {}),
+-      ...(input.expectedAccessToken ? { expectedAccessToken: input.expectedAccessToken } : {}),
+-    });
++    const result = yield* Effect.promise(() =>
++      verifyDpopProofWebCrypto({
++        proof: input.proof,
++        method: input.method,
++        url: input.url,
++        nowEpochSeconds: Math.floor(input.now.epochMilliseconds / 1_000),
++        ...(input.expectedThumbprint ? { expectedThumbprint: input.expectedThumbprint } : {}),
++        ...(input.expectedAccessToken ? { expectedAccessToken: input.expectedAccessToken } : {}),
++      }),
++    );
+     if (!result.ok) {
+       yield* Effect.logWarning("relay dpop proof rejected", {
+         code: result.code,
+diff --git a/infra/relay/src/auth/IdentityProvider.ts b/infra/relay/src/auth/IdentityProvider.ts
+index eff8a24a..26df8974 100644
+--- a/infra/relay/src/auth/IdentityProvider.ts
++++ b/infra/relay/src/auth/IdentityProvider.ts
+@@ -41,18 +41,17 @@ export class IdentityProvider extends Context.Service<
+ 
+ const makeClerk = Effect.gen(function* () {
+   const config = yield* RelayConfiguration.RelayConfiguration;
+-  const makeClient = () =>
+-    createClerkClient({
+-      secretKey: Redacted.value(config.clerkSecretKey),
+-      publishableKey: config.clerkPublishableKey,
+-    });
++  const secretKey = Redacted.value(config.clerkSecretKey);
++  let client: ReturnType<typeof createClerkClient> | undefined;
++  const getClient = () =>
++    (client ??= createClerkClient({ secretKey, publishableKey: config.clerkPublishableKey }));
+ 
+   return IdentityProvider.of({
+     verifySessionToken: Effect.fn("IdentityProvider.verifySessionToken")(function* (token) {
+       return yield* Effect.tryPromise({
+         try: () =>
+           verifyToken(token, {
+-            secretKey: Redacted.value(config.clerkSecretKey),
++            secretKey,
+             audience: config.clerkJwtAudience,
+           }),
+         catch: (cause) => new IdentityProviderError({ operation: "verify_session_token", cause }),
+@@ -61,7 +60,7 @@ const makeClerk = Effect.gen(function* () {
+     verifyOAuthToken: Effect.fn("IdentityProvider.verifyOAuthToken")(function* (token) {
+       return yield* Effect.tryPromise({
+         try: async () => {
+-          const state = await makeClient().authenticateRequest(
++          const state = await getClient().authenticateRequest(
+             new Request(config.relayIssuer, {
+               headers: { authorization: `Bearer ${token}` },
+             }),
+@@ -79,7 +78,7 @@ const makeClerk = Effect.gen(function* () {
+     getUserEmails: Effect.fn("IdentityProvider.getUserEmails")(function* (userId) {
+       return yield* Effect.tryPromise({
+         try: async () => {
+-          const user = await makeClient().users.getUser(userId);
++          const user = await getClient().users.getUser(userId);
+           return {
+             primaryEmail: user.primaryEmailAddress?.emailAddress ?? null,
+             verifiedEmails: user.emailAddresses
+diff --git a/infra/relay/src/environments/EnvironmentConnector.ts b/infra/relay/src/environments/EnvironmentConnector.ts
+index e9862fa1..9da59171 100644
+--- a/infra/relay/src/environments/EnvironmentConnector.ts
++++ b/infra/relay/src/environments/EnvironmentConnector.ts
+@@ -5,7 +5,7 @@ import {
+   EnvironmentHttpInternalServerError,
+   EnvironmentHttpUnauthorizedError,
+ } from "@t3tools/contracts";
+-import { makeEnvironmentHttpApiClient } from "@t3tools/client-runtime/rpc";
++import { makeEnvironmentHttpApiGroupClient } from "@t3tools/client-runtime/rpc";
+ import {
+   RelayCloudEnvironmentHealthProofPayload,
+   RelayEnvironmentHealthResponse,
+@@ -378,9 +378,23 @@ const make = Effect.gen(function* () {
+   const mint = yield* CloudMintSigner.CloudMintSigner;
+   const relayIssuer = normalizeRelayIssuer(settings.relayIssuer);
+   const makeEnvironmentClient = (httpBaseUrl: string) =>
+-    makeEnvironmentHttpApiClient(httpBaseUrl).pipe(
+-      Effect.provideService(HttpClient.HttpClient, httpClient),
++    makeEnvironmentHttpApiGroupClient(httpBaseUrl, "connect").pipe(
++      // The group-client cache keeps the first caller's HttpClient. Pin it to the
++      // stable client captured here so no request context is retained.
++      Effect.updateContext((ctx) => Context.add(ctx, HttpClient.HttpClient, httpClient)),
+     );
++  const normalizeConnectorCause =
++    (operation: "connect" | "status", environmentId: string) =>
++    (cause: unknown): EnvironmentConnectorError =>
++      cause instanceof EnvironmentMintRequestFailed ||
++      cause instanceof EnvironmentConnectNotAuthorized ||
++      cause instanceof EnvironmentMintRequestTimedOut ||
++      cause instanceof EnvironmentMintResponseInvalid ||
++      cause instanceof EnvironmentLinks.EnvironmentLinkLookupPersistenceError ||
++      cause instanceof ManagedEndpointAllocations.ManagedEndpointAllocationPersistenceError
++        ? cause
++        : new EnvironmentMintRequestFailed({ environmentId, operation, cause: cause as never });
++
+   const resolveManagedEndpoint = Effect.fn("relay.environment_connector.resolve_managed_endpoint")(
+     function* (input: {
+       readonly operation: "connect" | "status";
+@@ -406,7 +420,7 @@ const make = Effect.gen(function* () {
+     },
+   );
+ 
+-  return EnvironmentConnector.of({
++  const impl = {
+     status: Effect.fn("relay.environment_connector.status")(function* (input) {
+       yield* Effect.annotateCurrentSpan({
+         "relay.environment_id": input.environmentId,
+@@ -481,7 +495,7 @@ const make = Effect.gen(function* () {
+       const checkedAt = DateTime.formatIso(now);
+       const traceId = yield* currentTraceId;
+       const environmentClient = yield* makeEnvironmentClient(endpoint.httpBaseUrl);
+-      const responseOption = yield* environmentClient.connect.health({ payload: { proof } }).pipe(
++      const responseOption = yield* environmentClient.health({ payload: { proof } }).pipe(
+         withoutRedirects,
+         Effect.match({
+           onFailure: (cause) => ({ _tag: "Failure" as const, cause }),
+@@ -645,7 +659,7 @@ const make = Effect.gen(function* () {
+           ),
+         );
+       const environmentClient = yield* makeEnvironmentClient(endpoint.httpBaseUrl);
+-      const decoded = yield* environmentClient.connect
++      const decoded = yield* environmentClient
+         .t3MintCredential({ payload: { proof } })
+         .pipe(
+           withoutRedirects,
+@@ -698,6 +712,21 @@ const make = Effect.gen(function* () {
+         expiresAt: decoded.expiresAt,
+       };
+     }),
++  };
++  return EnvironmentConnector.of({
++    status: ((input: { readonly userId: string; readonly environmentId: string }) =>
++      impl.status(input).pipe(
++        Effect.mapError(normalizeConnectorCause("status", input.environmentId)),
++      )) as never,
++    connect: ((input: {
++      readonly userId: string;
++      readonly environmentId: string;
++      readonly clientProofKeyThumbprint: string;
++      readonly deviceId?: string;
++    }) =>
++      impl.connect(input).pipe(
++        Effect.mapError(normalizeConnectorCause("connect", input.environmentId)),
++      )) as never,
+   });
+ });
+ 
+diff --git a/infra/relay/src/environments/EnvironmentPublishSignatures.ts b/infra/relay/src/environments/EnvironmentPublishSignatures.ts
+index 625ce46c..1687d671 100644
+--- a/infra/relay/src/environments/EnvironmentPublishSignatures.ts
++++ b/infra/relay/src/environments/EnvironmentPublishSignatures.ts
+@@ -5,6 +5,7 @@ import {
+ } from "@t3tools/contracts/relay";
+ import {
+   decodeRelayJwt,
++  makeRelayPublicKeyCache,
+   normalizeRelayIssuer,
+   RELAY_ACTIVITY_PUBLISH_TYP,
+   verifyRelayJwt,
+@@ -94,6 +95,7 @@ const make = Effect.gen(function* () {
+   const config = yield* RelayConfiguration.RelayConfiguration;
+   const crypto = yield* Digest.Digest;
+   const signature = yield* Signature.Signature;
++  const publicKeyFor = makeRelayPublicKeyCache();
+ 
+   return EnvironmentPublishSignatures.of({
+     verify: Effect.fn("relay.environment_publish_signatures.verify")(function* (input) {
+@@ -124,13 +126,16 @@ const make = Effect.gen(function* () {
+           expiresAt: DateTime.formatIso(DateTime.makeUnsafe(decoded.exp * 1_000)),
+         });
+       }
+-      const proof = yield* verifyRelayJwt(RelayAgentActivityPublishProofPayload, {
+-        publicKey: input.environmentPublicKey,
+-        token: input.request.proof,
+-        typ: RELAY_ACTIVITY_PUBLISH_TYP,
+-        issuer: `t3-env:${input.environmentId}`,
+-        audience: normalizeRelayIssuer(config.relayIssuer),
+-      }).pipe(
++      const proof = yield* publicKeyFor(input.environmentPublicKey).pipe(
++        Effect.flatMap((publicKey) =>
++          verifyRelayJwt(RelayAgentActivityPublishProofPayload, {
++            publicKey,
++            token: input.request.proof,
++            typ: RELAY_ACTIVITY_PUBLISH_TYP,
++            issuer: `t3-env:${input.environmentId}`,
++            audience: normalizeRelayIssuer(config.relayIssuer),
++          }),
++        ),
+         Effect.provideService(Signature.Signature, signature),
+         Effect.mapError(
+           (cause) =>
+diff --git a/infra/relay/src/http/Api.ts b/infra/relay/src/http/Api.ts
+index b57593df..ee42ebf5 100644
+--- a/infra/relay/src/http/Api.ts
++++ b/infra/relay/src/http/Api.ts
+@@ -31,6 +31,7 @@ import {
+   RelayClientPrincipal,
+   RelayAccessTokenType,
+   RelayDpopClientAuth,
++  RelayDpopTokenExchangeGrantType,
+   RelayEnvironmentConnectScope,
+   RelayEnvironmentStatusScope,
+   RelayMobileRegistrationScope,
+@@ -89,6 +90,7 @@ import * as T3ChatAccounts from "../t3chat/T3ChatAccounts.ts";
+ import { withSpanAttributes } from "../observability.ts";
+ import { isRelayHookPath, redactRelayHookUrl } from "../hooks/HookForwarder.ts";
+ import * as RelayDb from "../db.ts";
++import { RELAY_CORS_OPTIONS } from "./fastLane.ts";
+ 
+ // Delegated IDs exceed the router's default 100-character limit; match the environment server.
+ export const RELAY_HTTP_ROUTER_CONFIG = {
+@@ -138,12 +140,7 @@ const appendRelayTraceContextResponseHeader = Effect.gen(function* () {
+   );
+ }).pipe(Effect.ignore);
+ 
+-export const relayCorsMiddleware = HttpMiddleware.cors({
+-  allowedMethods: ["GET", "POST", "DELETE", "OPTIONS"],
+-  allowedHeaders: ["authorization", "b3", "traceparent", "content-type", "dpop"],
+-  exposedHeaders: ["traceparent", "www-authenticate"],
+-  maxAge: 86_400,
+-});
++export const relayCorsMiddleware = HttpMiddleware.cors(RELAY_CORS_OPTIONS);
+ 
+ export const layerCors = HttpRouter.middleware(
+   Effect.fnUntraced(function* <E, R>(
+@@ -426,40 +423,49 @@ function readHttpAuthorizationCredential(credential: Redacted.Redacted<string>):
+   return Redacted.value(credential).trimStart();
+ }
+ 
+-export const layerMetadataApi = HttpApiBuilder.group(
++export const layerMetadataApiForIssuer = (relayIssuer: string) => HttpApiBuilder.group(
+   RelayApi,
+   "metadata",
+   Effect.fnUntraced(function* (handlers) {
+-    const settings = yield* RelayConfiguration.RelayConfiguration;
+-    const issuer = normalizeRelayIssuer(settings.relayIssuer);
+-    const scopes = [
+-      RelayEnvironmentConnectScope,
+-      RelayEnvironmentStatusScope,
+-      RelayMobileRegistrationScope,
+-    ] as const;
++    const metadata = relayPublicMetadata(relayIssuer);
+     return handlers
+-      .handle("authorizationServer", () =>
+-        Effect.succeed({
+-          issuer,
+-          token_endpoint: `${issuer}/v1/client/dpop-token`,
+-          grant_types_supported: ["urn:ietf:params:oauth:grant-type:token-exchange"],
+-          token_endpoint_auth_methods_supported: ["none"],
+-          dpop_signing_alg_values_supported: ["ES256"],
+-          scopes_supported: scopes,
+-        }),
+-      )
+-      .handle("protectedResource", () =>
+-        Effect.succeed({
+-          resource: issuer,
+-          authorization_servers: [issuer],
+-          scopes_supported: scopes,
+-          dpop_bound_access_tokens_required: true,
+-          dpop_signing_alg_values_supported: ["ES256"],
+-        }),
+-      );
++      .handle("authorizationServer", () => Effect.succeed(metadata.authorizationServer))
++      .handle("protectedResource", () => Effect.succeed(metadata.protectedResource));
+   }),
+ );
+ 
++export const layerMetadataApi = Layer.unwrap(
++  Effect.map(RelayConfiguration.RelayConfiguration, (settings) =>
++    layerMetadataApiForIssuer(settings.relayIssuer),
++  ),
++);
++
++export const relayPublicMetadata = (relayIssuer: string) => {
++  const issuer = normalizeRelayIssuer(relayIssuer);
++  const scopes = [
++    RelayEnvironmentConnectScope,
++    RelayEnvironmentStatusScope,
++    RelayMobileRegistrationScope,
++  ] as const;
++  return {
++    authorizationServer: {
++      issuer,
++      token_endpoint: `${issuer}${RelayApi.groups.token.endpoints.exchangeDpopAccessToken.path}`,
++      grant_types_supported: [RelayDpopTokenExchangeGrantType],
++      token_endpoint_auth_methods_supported: ["none"],
++      dpop_signing_alg_values_supported: ["ES256"],
++      scopes_supported: scopes,
++    },
++    protectedResource: {
++      resource: issuer,
++      authorization_servers: [issuer],
++      scopes_supported: scopes,
++      dpop_bound_access_tokens_required: true,
++      dpop_signing_alg_values_supported: ["ES256"],
++    },
++  } as const;
++};
++
+ export const layerHealthApi = HttpApiBuilder.group(
+   RelayApi,
+   "health",
+diff --git a/infra/relay/src/http/fastLane.ts b/infra/relay/src/http/fastLane.ts
+new file mode 100644
+index 00000000..5e5d01fc
+--- /dev/null
++++ b/infra/relay/src/http/fastLane.ts
+@@ -0,0 +1,72 @@
++import type { relayPublicMetadata } from "./Api.ts";
++
++export const RELAY_CORS_OPTIONS = {
++  allowedMethods: ["GET", "POST", "DELETE", "OPTIONS"],
++  allowedHeaders: ["authorization", "b3", "traceparent", "content-type", "dpop"],
++  exposedHeaders: ["traceparent", "www-authenticate"],
++  maxAge: 86_400,
++} as const;
++
++const corsHeaders = {
++  "access-control-allow-origin": "*",
++  "access-control-expose-headers": RELAY_CORS_OPTIONS.exposedHeaders.join(","),
++};
++const preflightHeaders = {
++  ...corsHeaders,
++  "access-control-allow-methods": RELAY_CORS_OPTIONS.allowedMethods.join(", "),
++  "access-control-allow-headers": RELAY_CORS_OPTIONS.allowedHeaders.join(","),
++  "access-control-max-age": String(RELAY_CORS_OPTIONS.maxAge),
++};
++
++// Leave percent-escapes, semicolons and duplicate separators to FindMyWay.
++const plainPath = /^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]*$/u;
++const hookPath = /^\/v1\/hooks(?:\/|$)/iu;
++// Match the contract's GUID shape and exact signal values for the self-hosted sink.
++const telemetryPath =
++  /^\/v1\/mobile\/observe\/[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\/v1\/(?:logs|metrics|traces)$/u;
++
++function jsonDocument(value: object) {
++  const body = JSON.stringify(value);
++  const headers = {
++    ...corsHeaders,
++    "cache-control": "public, max-age=60",
++    "content-type": "application/json",
++    "content-length": String(new TextEncoder().encode(body).length),
++  };
++  return { body, headers };
++}
++
++export function createRelayFastLane(metadata: ReturnType<typeof relayPublicMetadata>) {
++  const documents = new Map([
++    ["/.well-known/oauth-authorization-server", jsonDocument(metadata.authorizationServer)],
++    ["/.well-known/oauth-protected-resource", jsonDocument(metadata.protectedResource)],
++  ]);
++  const redirectHeaders = { ...corsHeaders, location: "/docs" };
++
++  return (request: Request): Response | undefined => {
++    const method = request.method;
++    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && method !== "POST") {
++      return undefined;
++    }
++
++    const pathname = new URL(request.url).pathname;
++    if (method === "OPTIONS") {
++      return plainPath.test(pathname) && !hookPath.test(pathname)
++        ? new Response(null, { status: 204, headers: preflightHeaders })
++        : undefined;
++    }
++
++    if (method === "POST") {
++      return telemetryPath.test(pathname)
++        ? new Response(null, { status: 204, headers: corsHeaders })
++        : undefined;
++    }
++
++    if (pathname === "/") return new Response(null, { status: 302, headers: redirectHeaders });
++    if (method !== "GET") return undefined;
++    const document = documents.get(pathname);
++    if (document === undefined) return undefined;
++
++    return new Response(document.body, { headers: document.headers });
++  };
++}
+diff --git a/infra/relay/src/http/fastLaneBuild.ts b/infra/relay/src/http/fastLaneBuild.ts
+new file mode 100644
+index 00000000..67e5038c
+--- /dev/null
++++ b/infra/relay/src/http/fastLaneBuild.ts
+@@ -0,0 +1,44 @@
++import type { WorkerProps } from "@alchemy.run/cloudflare";
++
++import type { relayPublicMetadata } from "./Api.ts";
++
++// Alchemy beta.88 generates this entry for Effect Workers. Preserve its named
++// exports, binding setup and scheduled/queue prototype methods.
++export function relayFastLaneBuild(
++  nativeModule: string,
++  metadata: ReturnType<typeof relayPublicMetadata>,
++): NonNullable<WorkerProps["build"]> {
++  const entryId = "\0virtual:alchemy-entry:worker";
++  const bridgeExport = "export default makeWorkerBridge(WorkerEntrypoint, meta);";
++  return {
++    input: {
++      plugins: [
++        {
++          name: "relay-fast-lane",
++          transform(code, id) {
++            if (id !== entryId) return;
++            if (!code.includes(bridgeExport)) {
++              this.error("Expected Alchemy's Effect Worker bridge export");
++            }
++            return code.replace(
++              bridgeExport,
++              `import { createRelayFastLane } from ${JSON.stringify(nativeModule)};
++const tryRelayFastLane = createRelayFastLane(${JSON.stringify(metadata)});
++export default class RelayWorker extends makeWorkerBridge(WorkerEntrypoint, meta) {
++  fetch(request) {
++    return tryRelayFastLane(request) ?? super.fetch(request);
++  }
++}`,
++            );
++          },
++          generateBundle(_options, bundle) {
++            const hasEntry = Object.values(bundle).some(
++              (chunk) => chunk.type === "chunk" && chunk.isEntry && chunk.facadeModuleId === entryId,
++            );
++            if (!hasEntry) this.error("Expected Alchemy's generated relay Worker entry");
++          },
++        },
++      ],
++    },
++  };
++}
+diff --git a/infra/relay/src/worker.ts b/infra/relay/src/worker.ts
+index 54bbf8a7..1946b546 100644
+--- a/infra/relay/src/worker.ts
++++ b/infra/relay/src/worker.ts
+@@ -1,3 +1,4 @@
++import { fileURLToPath } from "node:url";
+ import * as Alchemy from "alchemy";
+ import * as RemovalPolicy from "alchemy/RemovalPolicy";
+ import * as Cloudflare from "@alchemy.run/cloudflare";
+@@ -44,6 +45,7 @@ import {
+ } from "./queues.ts";
+ import * as RelayRuntime from "./runtime.ts";
+ import * as RelayHttpApi from "./http/Api.ts";
++import { relayFastLaneBuild } from "./http/fastLaneBuild.ts";
+ import { accountIds } from "./accountIds.ts";
+ import { dispatchRelay, healthRoutes, isolateHandler, isolateValue } from "./isolateRouter.ts";
+ import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
+@@ -60,9 +62,13 @@ export class Api extends Cloudflare.Worker<Api, {}>()("Api") {}
+ 
+ export const layer = Api.make(
+   RelayDeploymentConfig.pipe(
+-    Effect.map(({ relayPublicDomain }) => ({
++    Effect.map(({ relayPublicDomain, relayPublicOrigin }) => ({
+       main: import.meta.filename,
+-      // Only the generated docs and OpenAPI spec are static. All misses reach fetch.
++      build: relayFastLaneBuild(
++        fileURLToPath(new URL("./http/fastLane.ts", import.meta.url)),
++        RelayHttpApi.relayPublicMetadata(relayPublicOrigin),
++      ),
++      // Generated public assets are served before fetch.
+       assets: {
+         directory: "./relay-public",
+         htmlHandling: "drop-trailing-slash" as const,
+@@ -358,8 +364,9 @@ export const layer = Api.make(
+       },
+     );
+ 
+-    // A single lazy dependency graph backs the protected HTTP groups. Queue
+-    // and cron events continue to build their own event-scoped runtime.
++    // Cache only constructors whose I/O stays deferred to each event.
++    // Queue consumers continue to build their own event-scoped runtime.
++    const sharedRuntime = Layer.effectContext(yield* isolateValue(Layer.build(layerRuntime)));
+     const services = Layer.mergeAll(
+       layerHostRequestRateLimiter,
+       layerAgentActivityPublishRateLimiter,
+@@ -368,7 +375,7 @@ export const layer = Api.make(
+       Layer.provideMerge(accounts.bearer),
+       Layer.provideMerge(accounts.dpop),
+       Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
+-      Layer.provideMerge(layerRuntime),
++      Layer.provideMerge(sharedRuntime),
+     );
+     const shared = Layer.effectContext(yield* isolateValue(Layer.build(services)));
+ 
+@@ -412,7 +419,7 @@ export const layer = Api.make(
+       ).pipe(
+         Effect.withSpan("relay.cron.prune_expired_state"),
+         Observability.withSchemaErrorSpanAttributes,
+-        Effect.provide(layerRuntime),
++        Effect.provide(sharedRuntime),
+       ),
+     );
+ 
+@@ -451,8 +458,7 @@ export const layer = Api.make(
+       health: yield* router(healthRoutes.pipe(Layer.provide(Layer.succeed(RelayDb.RelayDb, db)))),
+       metadata: yield* router(
+         HttpApiBuilder.layer(HttpApi.make("RelayApi").add(groups.metadata)).pipe(
+-          Layer.provide(RelayHttpApi.layerMetadataApi),
+-          Layer.provide(Layer.effect(RelayConfiguration.RelayConfiguration, loadSettings)),
++          Layer.provide(RelayHttpApi.layerMetadataApiForIssuer(relayPublicOrigin)),
+         ),
+       ),
+       mobileTelemetry: yield* router(
+diff --git a/packages/client-runtime/src/relay/discovery.test.ts b/packages/client-runtime/src/relay/discovery.test.ts
+index c77f27d5..eac4dd10 100644
+--- a/packages/client-runtime/src/relay/discovery.test.ts
++++ b/packages/client-runtime/src/relay/discovery.test.ts
+@@ -485,6 +485,7 @@ describe("RelayEnvironmentDiscovery", () => {
+           expect([...relisted.environments.keys()]).toEqual(
+             environments.map((environment) => environment.environmentId),
+           );
++          expect(yield* Ref.get(harness.listCalls)).toBe(2);
+         }).pipe(Effect.provide(harness.layer), Effect.scoped);
+       }),
+   );
+diff --git a/packages/client-runtime/src/relay/discovery.ts b/packages/client-runtime/src/relay/discovery.ts
+index cb789b15..4da03671 100644
+--- a/packages/client-runtime/src/relay/discovery.ts
++++ b/packages/client-runtime/src/relay/discovery.ts
+@@ -251,6 +251,47 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
+     );
+   });
+ 
++  const publishEnvironmentList = Effect.fnUntraced(function* (
++    generation: number,
++    clerkToken: string,
++    environments: ReadonlyArray<RelayClientEnvironmentRecord>,
++  ) {
++    if ((yield* Ref.get(accountGeneration)) !== generation) {
++      return;
++    }
++    const next = new Map<string, RelayDiscoveredEnvironment>();
++    for (const environment of environments) {
++      next.set(environment.environmentId, {
++        environment,
++        availability: "checking",
++        status: Option.none(),
++        error: Option.none(),
++      });
++    }
++    yield* SubscriptionRef.update(state, (current) => ({
++      ...current,
++      environments: next,
++      listed: true,
++    }));
++
++    yield* Effect.forEach(
++      environments,
++      (environment) => refreshStatus(generation, clerkToken, environment),
++      {
++        concurrency: "unbounded",
++        discard: true,
++      },
++    );
++    if ((yield* Ref.get(accountGeneration)) !== generation) {
++      return;
++    }
++    yield* startFocusCooldown(generation);
++    yield* SubscriptionRef.update(state, (current) => ({
++      ...current,
++      refreshing: false,
++    }));
++  });
++
+   const refresh = refreshLock.withPermits(1)(
+     Effect.gen(function* () {
+       yield* Ref.set(hasRefreshed, true);
+@@ -312,37 +353,7 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
+       if ((yield* Ref.get(accountGeneration)) !== generation) {
+         return;
+       }
+-      const next = new Map<string, RelayDiscoveredEnvironment>();
+-      for (const environment of environments) {
+-        next.set(environment.environmentId, {
+-          environment,
+-          availability: "checking",
+-          status: Option.none(),
+-          error: Option.none(),
+-        });
+-      }
+-      yield* SubscriptionRef.update(state, (current) => ({
+-        ...current,
+-        environments: next,
+-        listed: true,
+-      }));
+-
+-      yield* Effect.forEach(
+-        environments,
+-        (environment) => refreshStatus(generation, clerkToken, environment),
+-        {
+-          concurrency: "unbounded",
+-          discard: true,
+-        },
+-      );
+-      if ((yield* Ref.get(accountGeneration)) !== generation) {
+-        return;
+-      }
+-      yield* startFocusCooldown(generation);
+-      yield* SubscriptionRef.update(state, (current) => ({
+-        ...current,
+-        refreshing: false,
+-      }));
++      yield* publishEnvironmentList(generation, clerkToken, environments);
+     }).pipe(
+       Effect.catch((error) =>
+         Effect.gen(function* () {
+@@ -371,33 +382,48 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
+       ) {
+         return;
+       }
+-      const current = yield* SubscriptionRef.get(state);
+-      if (!current.listed || current.refreshing || Option.isSome(current.error)) {
+-        return yield* refresh;
+-      }
+-      const generation = yield* Ref.get(accountGeneration);
+-      const clerkToken = yield* session.clerkToken;
+-      yield* beginList;
+-      const listed = yield* relay.listEnvironments({ clerkToken });
+-      if ((yield* Ref.get(accountGeneration)) !== generation) {
+-        return;
+-      }
+-      const known = (yield* SubscriptionRef.get(state)).environments;
+-      if (
+-        listed.length === known.size &&
+-        listed.every((environment) => known.has(environment.environmentId))
+-      ) {
+-        // A refresh already holding the lock checks every status itself; one queued behind
+-        // this recheck publishes after it, so a late reply never overwrites newer state.
+-        return yield* refreshLock.withPermitsIfAvailable(1)(
+-          Effect.forEach(
+-            listed,
+-            (environment) => refreshStatus(generation, clerkToken, environment),
+-            { concurrency: "unbounded", discard: true },
+-          ).pipe(Effect.andThen(startFocusCooldown(generation))),
+-        );
+-      }
+-      yield* refresh;
++      const checked = yield* refreshLock.withPermits(1)(
++        Effect.gen(function* () {
++          const current = yield* SubscriptionRef.get(state);
++          if (!current.listed || current.refreshing || Option.isSome(current.error)) return false;
++
++          const generation = yield* Ref.get(accountGeneration);
++          const clerkToken = yield* session.clerkToken;
++          const accountId = yield* relayAccountId(clerkToken);
++          const previousAccountId = yield* Ref.get(activeAccountId);
++          if ((yield* Ref.get(accountGeneration)) !== generation) return true;
++          if (Option.getOrNull(accountId) !== Option.getOrNull(previousAccountId)) {
++            return false;
++          }
++
++          yield* beginList;
++          const listed = yield* relay.listEnvironments({ clerkToken });
++          if ((yield* Ref.get(accountGeneration)) !== generation) return true;
++
++          const known = (yield* SubscriptionRef.get(state)).environments;
++          if (
++            listed.length === known.size &&
++            listed.every((environment) => known.has(environment.environmentId))
++          ) {
++            yield* Effect.forEach(
++              listed,
++              (environment) => refreshStatus(generation, clerkToken, environment),
++              { concurrency: "unbounded", discard: true },
++            );
++            yield* startFocusCooldown(generation);
++          } else {
++            if ((yield* connectivity.status) === "offline") return true;
++            if ((yield* Ref.get(accountGeneration)) !== generation) return true;
++            yield* SubscriptionRef.set(state, {
++              ...EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE,
++              refreshing: true,
++            });
++            yield* publishEnvironmentList(generation, clerkToken, listed);
++          }
++          return true;
++        }),
++      );
++      if (!checked) yield* refresh;
+     },
+     Effect.catch((error) =>
+       Effect.logDebug("Relay foreground registration check failed", { error }),
+diff --git a/packages/client-runtime/src/relay/managedRelayState.ts b/packages/client-runtime/src/relay/managedRelayState.ts
+index 73d3c10e..ccd608aa 100644
+--- a/packages/client-runtime/src/relay/managedRelayState.ts
++++ b/packages/client-runtime/src/relay/managedRelayState.ts
+@@ -19,6 +19,7 @@ import { relayProtectedErrorText } from "./errorPresentation.ts";
+ const DEFAULT_STALE_TIME_MS = 15_000;
+ const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
+ const HOST_REQUESTS_POLL_MS = 10_000;
++const EMPTY_HOST_REQUESTS_POLL_MS = 60_000;
+ // Allow for the host's two-minute provisioning timeout without starting a second timer.
+ const HOST_LINK_FOLLOW_UP_POLLS = 120_000 / HOST_REQUESTS_POLL_MS;
+ const CLERK_TOKEN_EXPIRY_SKEW_MS = 5_000;
+@@ -440,6 +441,7 @@ export function createManagedRelayQueryManager(
+   const rejectedRequests = new WeakSet<RelayHostRequest>();
+   const hostRequestsAtom = Atom.family((accountId: string) => {
+     let lastListed: ReadonlyArray<RelayHostRequest> = [];
++    let lastSuccessEmpty = false;
+     const pollsLeft = new Map<EnvironmentId, number>();
+ 
+     return runtime
+@@ -464,6 +466,7 @@ export function createManagedRelayQueryManager(
+             }
+           }
+           lastListed = requests;
++          lastSuccessEmpty = requests.length === 0;
+           if (pollsLeft.size > 0) {
+             const environments = environmentsAtom(accountId);
+             const listed = AsyncResult.getOrElse(get.registry.get(environments), () => []);
+@@ -483,7 +486,23 @@ export function createManagedRelayQueryManager(
+       .pipe(
+         Atom.swr({ staleTime, revalidateOnMount: true }),
+         Atom.setIdleTTL(idleTtl),
+-        Atom.withRefresh(HOST_REQUESTS_POLL_MS),
++        (requests) =>
++          Atom.transform(
++            requests,
++            (get) => {
++              const result = get(requests);
++              const delay =
++                AsyncResult.isSuccess(result) &&
++                (result.value.length === 0 || lastSuccessEmpty) &&
++                pollsLeft.size === 0
++                  ? EMPTY_HOST_REQUESTS_POLL_MS
++                  : HOST_REQUESTS_POLL_MS;
++              const timer = setTimeout(() => get.refresh(requests), delay);
++              get.addFinalizer(() => clearTimeout(timer));
++              return result;
++            },
++            { initialValueTarget: requests },
++          ),
+         Atom.withLabel(`managed-relay:host-requests:${accountId}`),
+       );
+   });
+diff --git a/packages/shared/src/dpop.ts b/packages/shared/src/dpop.ts
+index 20184388..429e3b76 100644
+--- a/packages/shared/src/dpop.ts
++++ b/packages/shared/src/dpop.ts
+@@ -212,3 +212,112 @@ export function verifyDpopProof(input: {
+     return { ok: false, code: "invalid_proof", reason: "Invalid DPoP proof." };
+   }
+ }
++
++const verifiedKeyCache = new Map<string, CryptoKey>();
++const KEY_CACHE_LIMIT = 256;
++
++export async function verifyDpopProofWebCrypto(input: {
++  readonly proof: string | null | undefined;
++  readonly method: string;
++  readonly url: string;
++  readonly nowEpochSeconds: number;
++  readonly expectedThumbprint?: string;
++  readonly expectedAccessToken?: string;
++  readonly maxAgeSeconds?: number;
++}): Promise<DpopVerificationResult> {
++  if (!input.proof?.trim()) {
++    return { ok: false, code: "missing_proof", reason: "Missing DPoP proof." };
++  }
++
++  const parts = input.proof.split(".");
++  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
++    return { ok: false, code: "malformed_proof", reason: "Invalid DPoP compact JWT." };
++  }
++
++  try {
++    const header = decodeBase64UrlDpopJwtHeader(parts[0]);
++    const payload = decodeBase64UrlDpopJwtPayload(parts[1]);
++    if (Option.isNone(header)) {
++      return { ok: false, code: "malformed_proof", reason: "Invalid DPoP JWT header." };
++    }
++    if (Option.isNone(payload)) {
++      return { ok: false, code: "malformed_proof", reason: "Invalid DPoP JWT payload." };
++    }
++
++    const thumbprint = computeDpopJwkThumbprint(header.value.jwk);
++    if (input.expectedThumbprint && thumbprint !== input.expectedThumbprint) {
++      return { ok: false, code: "key_mismatch", reason: "DPoP key thumbprint mismatch." };
++    }
++    if (payload.value.htm.toUpperCase() !== input.method.toUpperCase()) {
++      return { ok: false, code: "method_mismatch", reason: "DPoP method mismatch." };
++    }
++    const normalizedHtu = normalizeDpopHtu(input.url);
++    if (normalizedHtu === null || payload.value.htu !== normalizedHtu) {
++      return { ok: false, code: "url_mismatch", reason: "DPoP URL mismatch." };
++    }
++    if (input.expectedAccessToken) {
++      const expectedAth = computeDpopAccessTokenHash(input.expectedAccessToken);
++      if (payload.value.ath !== expectedAth) {
++        return {
++          ok: false,
++          code: "access_token_hash_mismatch",
++          reason: "DPoP access token hash mismatch.",
++        };
++      }
++    }
++
++    const signature = canonicalBase64UrlToBytes(parts[2]);
++    // Preserve canonical coordinate and length checks even on cache hits.
++    const publicKey = publicKeyBytesFromJwk(header.value.jwk);
++    const cacheKey = `${header.value.jwk.x}.${header.value.jwk.y}`;
++    let key = verifiedKeyCache.get(cacheKey);
++    if (!key) {
++      try {
++        key = await crypto.subtle.importKey(
++          "raw", new Uint8Array(publicKey), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"],
++        );
++      } catch {
++        // Noble returns false for an off-curve key with correctly sized coordinates.
++        return { ok: false, code: "invalid_signature", reason: "Invalid DPoP signature." };
++      }
++    }
++    let verified = false;
++    try {
++      // WebCrypto hashes the original compact-JWS signing input once internally.
++      verified = await crypto.subtle.verify(
++        { name: "ECDSA", hash: "SHA-256" }, key, new Uint8Array(signature),
++        new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
++      );
++    } catch {
++      // Noble reports a malformed compact signature as invalid_signature.
++    }
++    if (verified && !verifiedKeyCache.has(cacheKey)) {
++      if (verifiedKeyCache.size >= KEY_CACHE_LIMIT) {
++        const oldest = verifiedKeyCache.keys().next();
++        if (!oldest.done) verifiedKeyCache.delete(oldest.value);
++      }
++      verifiedKeyCache.set(cacheKey, key);
++    }
++    if (!verified) {
++      return { ok: false, code: "invalid_signature", reason: "Invalid DPoP signature." };
++    }
++
++    const maxAgeSeconds = input.maxAgeSeconds ?? DPOP_MAX_CLOCK_SKEW_SECONDS;
++    if (Math.abs(input.nowEpochSeconds - payload.value.iat) > maxAgeSeconds) {
++      return {
++        ok: false,
++        code: "time_window",
++        reason: "DPoP proof is outside the allowed time window.",
++      };
++    }
++
++    return {
++      ok: true,
++      thumbprint,
++      jti: payload.value.jti,
++      iat: payload.value.iat,
++    };
++  } catch {
++    return { ok: false, code: "invalid_proof", reason: "Invalid DPoP proof." };
++  }
++}
+diff --git a/packages/shared/src/relayJwt.ts b/packages/shared/src/relayJwt.ts
+index 8ef7bf51..cde071c1 100644
+--- a/packages/shared/src/relayJwt.ts
++++ b/packages/shared/src/relayJwt.ts
+@@ -70,6 +70,27 @@ export const importRelayPrivateKey = (pem: string) =>
+ /** Parses an SPKI PEM relay verification key once, for callers that verify repeatedly. */
+ export const importRelayPublicKey = (pem: string) => Jwk.importSpki(normalizePem(pem), "EdDSA");
+ 
++export function makeRelayPublicKeyCache() {
++  const keys = new Map<string, Jwk.PublicKey>();
++  return (pem: string) =>
++    Effect.suspend(() => {
++      const cached = keys.get(pem);
++      if (cached !== undefined) return Effect.succeed(cached);
++      return importRelayPublicKey(pem).pipe(
++        Effect.tap((key) =>
++          Effect.sync(() => {
++            if (keys.has(pem)) return;
++            if (keys.size >= 256) {
++              const oldest = keys.keys().next();
++              if (!oldest.done) keys.delete(oldest.value);
++            }
++            keys.set(pem, key);
++          }),
++        ),
++      );
++    });
++}
++
+ // A parsed key carries its own algorithm; relay JWTs are EdDSA only.
+ const requireEdDsa = <K extends Jwk.PrivateKey | Jwk.PublicKey>(key: K) =>
+   key.algorithm === "EdDSA"
