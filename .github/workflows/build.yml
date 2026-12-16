@@ -49,7 +49,7 @@ jobs:
         run: |
           sudo systemctl set-property --runtime docker.service MemoryMax=4G MemorySwapMax=0
           sudo systemd-run --scope -p MemoryMax=4G -p MemorySwapMax=0 -- \
-            docker build --memory=4g --memory-swap=4g --file Dockerfile --tag t3-deployment-web:candidate .
+            docker build --file Dockerfile --tag t3-deployment-web:candidate .
           docker run --rm --entrypoint caddy t3-deployment-web:candidate validate --config /etc/caddy/Caddyfile
           docker save t3-deployment-web:candidate | gzip -1 > web.tar.gz
       - uses: actions/upload-artifact@v4
