@@ -508,7 +508,7 @@
      </SettingsPageContainer>
 --- /dev/null
 +++ b/apps/web/src/components/settings/LiveCallsSettingsSection.tsx
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,423 @@
 +import {
 +  AuthSettingsWriteScope,
 +  DEFAULT_SERVER_SETTINGS,
@@ -589,9 +589,10 @@
 +  );
 +  const disabled = busy || !targets.length || targets.some((t) => !writable.has(t.environmentId));
 +  const selectedTarget =
-+    targets.find((t) => t.environmentId === preferredEnvironment && t.settings.liveCalls.enabled) ??
++    targets.find((t) => t.environmentId === preferredEnvironment) ??
 +    targets.find((t) => t.settings.liveCalls.enabled);
 +  const selectedMachine = machines.find((m) => m.environmentId === selectedTarget?.environmentId);
++  const enabled = selectedTarget?.settings.liveCalls.enabled === true;
 +  const selectedTargets = targets.filter((t) => t.environmentId === selectedMachine?.environmentId);
 +  const first = selectedTarget?.settings.liveCalls ?? DEFAULT_SERVER_SETTINGS.liveCalls;
 +  const modelMixed = selectedTargets.some((t) => t.settings.liveCalls.model !== first.model);
@@ -665,13 +666,13 @@
 +          <div className="flex w-full min-w-0 items-center gap-1.5 @min-[32rem]/settings-row:w-auto">
 +            <Select
 +              disabled={disabled}
-+              value={selectedMachine ? "cloud:" + selectedMachine.environmentId : "off"}
++              value={enabled && selectedMachine ? "cloud:" + selectedMachine.environmentId : "off"}
 +              onValueChange={(value) => {
 +                if (value === "off" && selectedMachine) {
 +                  void persist(() => ({ enabled: false }), {
 +                    machine: selectedMachine.environmentId,
 +                  }).then((saved) => {
-+                    if (saved) setPreferredEnvironment(null);
++                    if (saved) setPreferredEnvironment(selectedMachine.environmentId);
 +                  });
 +                } else {
 +                  const machine = machines.find((m) => "cloud:" + m.environmentId === value);
@@ -686,7 +687,7 @@
 +              >
 +                <SelectValue>
 +                  <span className="flex min-w-0 items-center gap-2">
-+                    {selectedMachine ? (
++                    {enabled && selectedMachine ? (
 +                      <>
 +                        <SpeechProviderIcon provider="openai" />
 +                        <span className="truncate">
@@ -729,7 +730,7 @@
 +                ))}
 +              </SelectPopup>
 +            </Select>
-+            {selectedMachine && (
++            {enabled && selectedMachine && (
 +              <SharedTooltipTrigger
 +                label={manage}
 +                render={
@@ -781,7 +782,7 @@
 +          close={() => setEditing(null)}
 +        />
 +      )}
-+      {selectedMachine && (
++      {enabled && selectedMachine && (
 +        <>
 +          <VoiceModelSummary selected={selected} title={gt`Model`} />
 +          <AdvancedSettings targetIds={["voice-live-models"]} keepsState>
