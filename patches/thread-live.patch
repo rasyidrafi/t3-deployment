@@ -2750,12 +2750,14 @@ index 0000000..dcf776b
 +}
 diff --git a/apps/server/src/thread-live/ThreadLiveContext.test.ts b/apps/server/src/thread-live/ThreadLiveContext.test.ts
 new file mode 100644
-index 0000000..341067a
+index 0000000..fb09bf5
 --- /dev/null
 +++ b/apps/server/src/thread-live/ThreadLiveContext.test.ts
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,716 @@
 +import { expect, it } from "@effect/vitest";
 +import {
++  ChatAttachmentId,
++  ComposerContextId,
 +  CommandId,
 +  MessageId,
 +  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -2766,6 +2768,7 @@ index 0000000..341067a
 +import { SqlClient } from "effect/sql/SqlClient";
 +
 +import { layerMemory } from "../persistence/Sqlite.ts";
++import Migration0137 from "../persistence/Migrations/137_ThreadLiveTailClaims.ts";
 +import {
 +  buildLiveHistory,
 +  liveSessionHistoryCurrent,
@@ -2868,7 +2871,7 @@ index 0000000..341067a
 +        INSERT INTO thread_live_sessions
 +          (session_id, thread_id, session_ordinal, owner_session_id, request_id, offer_digest,
 +           live_model_id, state, start_thread_sequence, lease_until_ms, started_ms, ended_ms)
-+        VALUES ('prior-call', 'thread', 1, 'owner', 'prior-request', 'sdp', 'live', 'ended', 0, 10, 0, 4)
++        VALUES ('prior-call', 'thread', 1, 'owner', 'prior-request', 'sdp', 'live', 'failed', 0, 10, 0, 4)
 +      `;
 +      yield* sql`
 +        INSERT INTO thread_live_turns (session_id, session_seq, role, transcript, recorded_ms)
@@ -2911,8 +2914,15 @@ index 0000000..341067a
 +      yield* stageVoiceContext(input);
 +      const beforeDispatch = yield* withThreadLiveContext(providerInput);
 +      expect(beforeDispatch).toContain("Option two uses SQLite");
-+      expect(beforeDispatch).not.toContain("The plan is to build a cache.");
++      expect(beforeDispatch).toContain("The plan is to build a cache.");
 +      expect(beforeDispatch).not.toContain("hunter2");
++      // Snapshots written before the simplification remain readable.
++      yield* sql`
++        UPDATE thread_live_context
++        SET context_text = json_set(context_text, '$.throughSessionId', 'call', '$.throughSequence', 1)
++        WHERE message_id = ${input.messageId}
++      `;
++      expect(yield* withThreadLiveContext(providerInput)).toBe(beforeDispatch);
 +      yield* sql`
 +      UPDATE thread_live_delegations SET disposition = 'accepted', pending_text = NULL
 +      WHERE message_id = 'message-1'
@@ -2931,7 +2941,7 @@ index 0000000..341067a
 +        }),
 +      ).toBe(input.text);
 +      expect(yield* withThreadLiveContext({ ...providerInput, run: { freshContext: true } })).toBe(
-+        input.text,
++        beforeDispatch,
 +      );
 +      expect(
 +        yield* withThreadLiveContext({ ...providerInput, threadId: ThreadId.make("other-thread") }),
@@ -2948,7 +2958,7 @@ index 0000000..341067a
 +        text: next.text,
 +      });
 +      expect(nextPrompt).toContain("The next idea");
-+      expect(nextPrompt).not.toContain("Option two uses SQLite");
++      expect(nextPrompt).toContain("Option two uses SQLite");
 +      yield* sql`
 +        UPDATE thread_live_delegations SET disposition = 'superseded' WHERE message_id = 'message-2'
 +      `;
@@ -3067,6 +3077,7 @@ index 0000000..341067a
 +      ["user", "current"],
 +      ["assistant", "Previous call"],
 +      ["user", "Next call"],
++      ["user", "Failed call"],
 +    ]);
 +    const other = yield* buildLiveHistory(threadId, management, "other");
 +    expect(other.map(({ content }) => content[0].text)).toEqual([
@@ -3199,7 +3210,6 @@ index 0000000..341067a
 +
 +      yield* stageTypedTail({ ...source, ownerSessionId: "other-owner" });
 +      yield* stageTypedTail({ ...source, command: { ...command, freshContext: true } });
-+      yield* stageTypedTail({ ...source, command: { ...command, explicitQueue: true } });
 +      yield* stageTypedTail({
 +        ...source,
 +        command: { ...command, senderThreadId: ThreadId.make("child") },
@@ -3227,7 +3237,10 @@ index 0000000..341067a
 +      yield* Effect.all([stageTypedTail(source), stageTypedTail({ ...source, command: next })], {
 +        concurrency: 1,
 +      });
-+      expect(yield* claims).toEqual([{ message_id: command.messageId }]);
++      expect(yield* claims).toEqual([
++        { message_id: command.messageId },
++        { message_id: next.messageId },
++      ]);
 +      expect(yield* withThreadLiveContext(providerInput)).toBe(command.text);
 +      yield* append({
 +        id: "wrong-binding",
@@ -3250,14 +3263,21 @@ index 0000000..341067a
 +        payload: { id: command.messageId },
 +      });
 +      yield* discardTypedTail(source);
-+      expect(yield* claims).toEqual([{ message_id: command.messageId }]);
++      expect(yield* claims).toEqual([
++        { message_id: command.messageId },
++        { message_id: next.messageId },
++      ]);
 +      yield* recoverTypedTails;
 +      const tailPrompt = yield* withThreadLiveContext(providerInput);
 +      expect(tailPrompt).toContain("The last idea was a local cache.");
 +      expect(tailPrompt).toContain("Use the offline design.");
-+      expect(tailPrompt).not.toContain("Abandoned call.");
++      expect(tailPrompt).toContain("Abandoned call.");
 +      yield* stageTypedTail({ ...source, command: next });
-+      expect(yield* claims).toEqual([{ message_id: command.messageId }]);
++      expect(yield* claims).toEqual([
++        { message_id: command.messageId },
++        { message_id: next.messageId },
++      ]);
++      yield* discardTypedTail({ ...source, command: next });
 +      yield* sql`
 +        INSERT INTO thread_live_sessions
 +          (session_id, thread_id, session_ordinal, owner_session_id, request_id, offer_digest,
@@ -3274,7 +3294,7 @@ index 0000000..341067a
 +      `;
 +      const nextSnapshot = yield* readNextSnapshot;
 +      expect(nextSnapshot[0]?.context_text).toContain("Try a different option.");
-+      expect(nextSnapshot[0]?.context_text).not.toContain("offline design.");
++      expect(nextSnapshot[0]?.context_text).toContain("offline design.");
 +      expect(tailPrompt).not.toContain("Keep responses concise and action-oriented.");
 +      expect(
 +        yield* withThreadLiveContext({
@@ -3330,12 +3350,132 @@ index 0000000..341067a
 +it("redacts short credentials before sending voice history", () => {
 +  expect(contextText("The account password is garden-lamp.", 500)).not.toContain("garden-lamp");
 +});
++
++it.effect("keeps recent active-call dialogue for queued typed follow-ups", () =>
++  Effect.gen(function* () {
++    const sql = yield* SqlClient;
++    const threadId = ThreadId.make("active-follow-up");
++    // Existing installations need the old one-snapshot-per-call index removed too.
++    yield* sql`CREATE UNIQUE INDEX thread_live_one_tail ON thread_live_context(session_id) WHERE kind = 'tail'`;
++    yield* Migration0137;
++    yield* sql`
++      INSERT INTO orchestration_v2_projection_threads
++        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
++         created_at, updated_at, payload_json)
++      VALUES (${threadId}, 'project', 'Thread', 'codex', 'full-access', 'default', 'now', 'now', '{}')
++    `;
++    yield* sql`
++      INSERT INTO thread_live_sessions
++        (session_id, thread_id, session_ordinal, owner_session_id, request_id, offer_digest,
++         live_model_id, state, start_thread_sequence, lease_until_ms, started_ms)
++      VALUES ('active-call', ${threadId}, 1, 'owner', 'request', 'sdp', 'live', 'active', 0, 100, 0)
++    `;
++    for (let index = 1; index <= 26; index++) {
++      const text = index === 1 ? `${"detail ".repeat(110)}FIRST DECISION` : `turn ${index}`;
++      yield* sql`
++        INSERT INTO thread_live_turns (session_id, session_seq, role, transcript, recorded_ms)
++        VALUES ('active-call', ${index}, 'user', ${text}, ${index})
++      `;
++    }
++    const command = {
++      type: "message.dispatch",
++      commandId: CommandId.make("active-command"),
++      threadId,
++      messageId: MessageId.make("active-message"),
++      text: "Implement the decision",
++      dispatchMode: { type: "queue_after_active" },
++      explicitQueue: true,
++      createdBy: "user",
++      creationSource: "web",
++      attachments: [
++        {
++          type: "image",
++          id: ChatAttachmentId.make("active-image"),
++          name: "image.png",
++          mimeType: "image/png",
++          sizeBytes: 3,
++        },
++      ],
++      context: {
++        version: 1,
++        records: [
++          {
++            version: 1,
++            contextId: ComposerContextId.make("ctx_active"),
++            kind: "future-thing",
++            label: "Context",
++            payload: {},
++          },
++        ],
++      },
++    } as const;
++    yield* stageTypedTail({ ownerSessionId: "other", command });
++    const count = sql<{ count: number }>`SELECT COUNT(*) AS count FROM thread_live_context`;
++    expect((yield* count)[0]?.count).toBe(0);
++    yield* stageTypedTail({ ownerSessionId: "owner", command });
++    yield* sql`
++      INSERT INTO orchestration_events
++        (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
++         command_id, actor_kind, payload_json, metadata_json, application_event_version)
++      VALUES ('active-binding', 'thread', ${threadId}, 1, 'message.updated', 'now',
++        ${command.commandId}, 'server', ${JSON.stringify({ id: command.messageId })}, '{}', 2)
++    `;
++    const now = DateTime.makeUnsafe(0);
++    const message: OrchestrationV2ConversationMessage = {
++      id: command.messageId,
++      threadId,
++      runId: null,
++      nodeId: null,
++      role: "user",
++      createdBy: "user",
++      creationSource: "web",
++      text: command.text,
++      attachments: command.attachments,
++      context: command.context,
++      streaming: false,
++      createdAt: now,
++      updatedAt: now,
++    };
++    const input = { sql, threadId, message, run: {}, text: message.text };
++    const prompt = yield* withThreadLiveContext(input);
++    expect(prompt).toContain("FIRST DECISION");
++    expect(prompt).toContain("turn 26");
++    expect(prompt.indexOf("FIRST DECISION")).toBeLessThan(prompt.indexOf("turn 26"));
++
++    const next = {
++      ...command,
++      commandId: CommandId.make("next"),
++      messageId: MessageId.make("next"),
++    };
++    yield* stageTypedTail({ ownerSessionId: "owner", command: next });
++    expect((yield* count)[0]?.count).toBe(2);
++    const nextSnapshot = yield* sql<{ context_text: string }>`
++      SELECT context_text FROM thread_live_context WHERE message_id = ${next.messageId}
++    `;
++    expect(nextSnapshot[0]?.context_text).toContain("FIRST DECISION");
++
++    // An edited queued prompt must not retain another session's private snapshot.
++    yield* sql`
++      INSERT INTO orchestration_command_receipts
++        (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, command_type)
++      VALUES ('edit', 'thread', ${threadId}, 'now', 2, 'accepted', 'queued-run.edit')
++    `;
++    yield* sql`
++      INSERT INTO orchestration_events
++        (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
++         command_id, actor_kind, payload_json, metadata_json, application_event_version)
++      VALUES ('edited', 'thread', ${threadId}, 2, 'message.updated', 'now',
++        'edit', 'server', ${JSON.stringify({ id: command.messageId })}, '{}', 2)
++    `;
++    expect(yield* withThreadLiveContext(input)).toBe(message.text);
++  }).pipe(Effect.provide(layerMemory)),
++);
 diff --git a/apps/server/src/thread-live/ThreadLiveContext.ts b/apps/server/src/thread-live/ThreadLiveContext.ts
 new file mode 100644
-index 0000000..9650954
+index 0000000..0344190
 --- /dev/null
 +++ b/apps/server/src/thread-live/ThreadLiveContext.ts
-@@ -0,0 +1,664 @@
+@@ -0,0 +1,624 @@
 +// oxlint-disable-next-line effecttsgo/node-builtin-import -- Keep the persisted SHA-256 digest synchronous and platform-independent.
 +import * as NodeCrypto from "node:crypto";
 +import {
@@ -3473,7 +3613,7 @@ index 0000000..9650954
 +  const messageIds = rows.map(({ item }) => item.messageId);
 +  const messages = yield* management.getMessagesById(threadId, messageIds);
 +  const voiceRows = yield* sql<{ message_id: string; owner_session_id: string; eligible: number }>`
-+    SELECT d.message_id, s.owner_session_id, (s.owner_session_id = ${ownerSessionId} AND s.state = 'ended'
++    SELECT d.message_id, s.owner_session_id, (s.owner_session_id = ${ownerSessionId} AND s.state IN ('ended', 'failed')
 +      AND ${sameHistory(sql)}) AS eligible
 +    FROM thread_live_delegations d
 +    JOIN thread_live_sessions s ON s.session_id = d.session_id
@@ -3548,7 +3688,7 @@ index 0000000..9650954
 +  }
 +  const turns = yield* readVoiceTurns(sql, { threadId, ownerSessionId }, "startup");
 +  for (const turn of turns.toReversed()) {
-+    const text = contextText(turn.transcript, 600);
++    const text = contextText(turn.transcript, 2_000);
 +    if (text === "") continue;
 +    groups.push({
 +      runId: turn.session_id,
@@ -3651,8 +3791,6 @@ index 0000000..9650954
 +    digest: Schema.String,
 +    dialogue: Schema.String,
 +    commandId: Schema.optional(Schema.String),
-+    throughSessionId: Schema.optional(Schema.String),
-+    throughSequence: Schema.optional(Schema.Number),
 +  }),
 +);
 +const encodeDialogue = Schema.encodeEffect(DialogueJson);
@@ -3662,14 +3800,13 @@ index 0000000..9650954
 +interface VoiceScope {
 +  readonly threadId: string;
 +  readonly ownerSessionId: string;
-+  readonly sessionId?: string;
 +}
 +
-+// Legacy snapshots cover only their own call. A new snapshot advances through
-+// the last included turn, superseding older dialogue outside the bounded window.
++// Keep recent voice history available for follow-ups; repeating it is harmless
++// and avoids treating a queued or interrupted prompt as delivered.
 +const readVoiceTurns = (
 +  sql: SqlClient,
-+  { threadId, ownerSessionId, sessionId }: VoiceScope,
++  { threadId, ownerSessionId }: VoiceScope,
 +  purpose: "startup" | "provider",
 +) => sql<{
 +  session_id: string;
@@ -3678,46 +3815,14 @@ index 0000000..9650954
 +  transcript: string;
 +  recorded_ms: number;
 +}>`
-+  WITH handoffs AS (
-+    SELECT source.session_ordinal,
-+      COALESCE(json_extract(c.context_text, '$.throughSequence'), c.through_seq) AS through_seq,
-+      json_extract(c.context_text, '$.throughSessionId') IS NOT NULL AS spans_sessions
-+    FROM thread_live_context c
-+    JOIN thread_live_sessions previous ON previous.session_id = c.session_id
-+    JOIN thread_live_sessions source
-+      ON source.session_id = COALESCE(json_extract(c.context_text, '$.throughSessionId'), c.session_id)
-+      AND source.thread_id = previous.thread_id AND source.owner_session_id = previous.owner_session_id
-+    LEFT JOIN thread_live_delegations d ON d.session_id = c.session_id AND d.message_id = c.message_id
-+    WHERE ${purpose} = 'provider'
-+      AND previous.thread_id = ${threadId} AND previous.owner_session_id = ${ownerSessionId}
-+      AND (previous.state = 'ended' OR (previous.session_id = ${sessionId ?? null} AND previous.state = 'active'))
-+      AND (
-+        (c.kind = 'delegation' AND d.disposition IN ('accepted', 'answered', 'superseded', 'detached'))
-+        OR (
-+          c.kind = 'tail' AND EXISTS (
-+            SELECT 1 FROM orchestration_events e
-+            WHERE e.aggregate_kind = 'thread' AND e.application_event_version = 2
-+              AND e.stream_id = c.thread_id AND e.command_id = json_extract(c.context_text, '$.commandId')
-+              AND e.sequence > previous.start_thread_sequence AND e.event_type = 'message.updated'
-+              AND json_extract(e.payload_json, '$.id') = c.message_id
-+          )
-+        )
-+      )
-+      AND COALESCE(json_extract(c.context_text, '$.throughSequence'), c.through_seq) > 0
-+  )
 +  SELECT t.session_id, t.session_seq, t.role, t.transcript, t.recorded_ms
 +  FROM thread_live_sessions s
 +  JOIN thread_live_turns t ON t.session_id = s.session_id
 +  WHERE s.thread_id = ${threadId} AND s.owner_session_id = ${ownerSessionId}
-+    AND (s.state = 'ended' OR (s.session_id = ${sessionId ?? null} AND s.state = 'active'))
-+    AND NOT EXISTS (
-+      SELECT 1 FROM handoffs h
-+      WHERE (s.session_ordinal = h.session_ordinal AND t.session_seq <= h.through_seq)
-+        OR (h.spans_sessions AND s.session_ordinal < h.session_ordinal)
-+    )
++    AND (s.state IN ('ended', 'failed') OR (${purpose} = 'provider' AND s.state IN ('active', 'closing')))
 +    AND ${sameHistory(sql)}
 +  ORDER BY s.session_ordinal DESC, t.session_seq DESC
-+  LIMIT 24
++  LIMIT 128
 +`;
 +
 +const readDialogue = Effect.fn("ThreadLiveContext.readDialogue")(function* (
@@ -3730,12 +3835,12 @@ index 0000000..9650954
 +  let from = 0;
 +  let bytes = 2;
 +  for (const turn of turns) {
-+    const text = contextText(turn.transcript, 600);
++    const text = contextText(turn.transcript, 32_000);
 +    if (text === "") continue;
 +    const fragment = { role: turn.role, text };
 +    bytes +=
 +      Buffer.byteLength(yield* encodeDialogue([fragment])) - 2 + (fragments.length === 0 ? 0 : 1);
-+    if (bytes > 8_000) break;
++    if (bytes > 40_000) break;
 +    newest ??= turn;
 +    if (newest.session_id === turn.session_id) from = turn.session_seq;
 +    fragments.push(fragment);
@@ -3773,8 +3878,6 @@ index 0000000..9650954
 +        const snapshot = yield* encodeSnapshot({
 +          digest: digest(input.text),
 +          dialogue,
-+          throughSessionId: sessionId,
-+          throughSequence: through,
 +        });
 +        // An empty snapshot still records this message's voice origin, including on retry.
 +        yield* sql`
@@ -3818,12 +3921,10 @@ index 0000000..9650954
 +    command.steerFollowUpOfRunId !== undefined ||
 +    command.steerFollowUpAfterRunOrdinal !== undefined ||
 +    command.usageLimitRecoveryRequestId !== undefined ||
-+    command.explicitQueue === true ||
 +    command.deliveryIntent === "restart" ||
 +    (command.dispatchMode.type !== "start_immediately" &&
-+      command.dispatchMode.type !== "steer_active") ||
-+    command.attachments.length > 0 ||
-+    (command.context?.records.length ?? 0) > 0 ||
++      command.dispatchMode.type !== "steer_active" &&
++      command.dispatchMode.type !== "queue_after_active") ||
 +    command.context?.guest !== undefined ||
 +    !isPlainPrompt(command.text)
 +  )
@@ -3836,9 +3937,6 @@ index 0000000..9650954
 +      SELECT thread_id
 +      FROM orchestration_v2_projection_threads
 +      WHERE thread_id = ${command.threadId} AND deleted_at IS NULL AND archived_at IS NULL
-+        AND NOT EXISTS (
-+          SELECT 1 FROM thread_live_sessions WHERE thread_id = ${command.threadId} AND ended_ms IS NULL
-+        )
 +        AND NOT EXISTS (
 +          SELECT 1 FROM thread_live_context WHERE message_id = ${command.messageId}
 +        )
@@ -3866,8 +3964,6 @@ index 0000000..9650954
 +          digest: digest(command.text),
 +          dialogue,
 +          commandId: command.commandId,
-+          throughSessionId: sessionId,
-+          throughSequence: through,
 +        });
 +        yield* sql`
 +      INSERT INTO thread_live_context
@@ -3948,11 +4044,8 @@ index 0000000..9650954
 +  if (
 +    sql === undefined ||
 +    message.threadId !== threadId ||
-+    run.freshContext === true ||
 +    run.delegatedTaskId !== undefined ||
-+    !eligibleUserMessage(message) ||
-+    message.attachments.length !== 0 ||
-+    (message.context?.records.length ?? 0) !== 0
++    !eligibleUserMessage(message)
 +  )
 +    return text;
 +  const rows = yield* sql<{ context_text: string; kind: "tail" | "delegation" }>`
@@ -3961,8 +4054,15 @@ index 0000000..9650954
 +    JOIN thread_live_sessions s ON s.session_id = c.session_id AND s.thread_id = c.thread_id
 +    LEFT JOIN thread_live_delegations d ON d.session_id = c.session_id AND d.message_id = c.message_id
 +    WHERE c.thread_id = ${threadId} AND c.message_id = ${message.id} AND ${sameHistory(sql)}
++      AND NOT EXISTS (
++        SELECT 1 FROM orchestration_events e
++        JOIN orchestration_command_receipts r ON r.command_id = e.command_id
++        WHERE e.stream_id = c.thread_id AND e.event_type = 'message.updated'
++          AND r.command_type = 'queued-run.edit'
++          AND json_extract(e.payload_json, '$.id') = c.message_id
++      )
 +      AND (
-+        (c.kind = 'delegation' AND s.state IN ('active', 'closing', 'ended')
++        (c.kind = 'delegation' AND s.state IN ('active', 'closing', 'ended', 'failed')
 +          AND d.disposition IN ('dispatching', 'accepted', 'answered', 'superseded', 'detached'))
 +        OR (
 +          c.kind = 'tail' AND EXISTS (
@@ -5295,10 +5395,10 @@ index 0000000..592fbca
 +).pipe(Layer.provide(ThreadLiveStore.layer));
 diff --git a/apps/server/src/thread-live/ThreadLiveStore.test.ts b/apps/server/src/thread-live/ThreadLiveStore.test.ts
 new file mode 100644
-index 0000000..fccf5a7
+index 0000000..a538dcf
 --- /dev/null
 +++ b/apps/server/src/thread-live/ThreadLiveStore.test.ts
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,404 @@
 +import { assert, describe, it } from "@effect/vitest";
 +import * as NodeServices from "@effect/platform-node/NodeServices";
 +import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -5317,7 +5417,10 @@ index 0000000..fccf5a7
 +      const sql = yield* SqlClient.SqlClient;
 +      yield* sql`PRAGMA foreign_keys = ON`;
 +      yield* runMigrations({ toMigrationInclusive: 135 });
-+      assert.deepStrictEqual(yield* runMigrations(), [[136, "ThreadLive"]]);
++      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 136 }), [
++        [136, "ThreadLive"],
++      ]);
++      assert.deepStrictEqual(yield* runMigrations(), [[137, "ThreadLiveTailClaims"]]);
 +      assert.deepStrictEqual(yield* runMigrations(), []);
 +    }),
 +  ).pipe(
@@ -6344,10 +6447,10 @@ index 0000000..f8cd3fb
 +}
 diff --git a/apps/server/src/thread-live/VoiceReply.test.ts b/apps/server/src/thread-live/VoiceReply.test.ts
 new file mode 100644
-index 0000000..26d7f8f
+index 0000000..8218a39
 --- /dev/null
 +++ b/apps/server/src/thread-live/VoiceReply.test.ts
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,132 @@
 +import { MessageId, NodeId, ProviderTurnId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 +import * as DateTime from "effect/DateTime";
 +import { describe, expect, it } from "vite-plus/test";
@@ -6414,7 +6517,7 @@ index 0000000..26d7f8f
 +    expect(selectAssistantItem({ ...run, status: "failed" }, [reply], turns)).toBeUndefined();
 +  });
 +
-+  it("ignores fenced code, tables and URLs and speaks at most two complete sentences", () => {
++  it("ignores fenced code, tables and URLs and keeps complete sentences", () => {
 +    expect(
 +      sanitizeSpeech(
 +        [
@@ -6426,7 +6529,7 @@ index 0000000..26d7f8f
 +          "The **tests** passed. The rollout is ready. More details are in the thread.",
 +        ].join("\n"),
 +      ),
-+    ).toBe("The tests passed. The rollout is ready.");
++    ).toBe("The tests passed. The rollout is ready. More details are in the thread.");
 +  });
 +
 +  it.each([
@@ -6446,13 +6549,46 @@ index 0000000..26d7f8f
 +      "The tests passed.",
 +    );
 +  });
++
++  it("preserves ordinary inline filenames and list summaries without exposing secrets or code", () => {
++    expect(sanitizeSpeech("Fixed `auth_service.ts` and updated `getUser()`.")).toBe(
++      "Fixed auth_service.ts and updated getUser().",
++    );
++    expect(sanitizeSpeech("- Updated [VoiceReply.ts](/tmp/VoiceReply.ts:5)\n- Tests passed")).toBe(
++      "Updated VoiceReply.ts. Tests passed.",
++    );
++    expect(
++      sanitizeSpeech("- Updated the configuration.\n\nTests failed: the server cannot start."),
++    ).toBe("Updated the configuration. Tests failed: the server cannot start.");
++    expect(sanitizeSpeech("- Fixed the login bug\n- Added tests\n- Tests failed")).toBe(
++      "Fixed the login bug. Added tests. Tests failed.",
++    );
++    expect(sanitizeSpeech("- Fixed password reset in `auth.ts`.\n- Tests passed.")).toBe(
++      "Fixed password reset in auth.ts. Tests passed.",
++    );
++    expect(sanitizeSpeech("- Updated the login page.\n- Tests failed: invalid password.")).toBe(
++      "Updated the login page. Tests failed: invalid password.",
++    );
++    expect(sanitizeSpeech("Updated `auth.ts` and added tests")).toBe(
++      "Updated auth.ts and added tests.",
++    );
++    expect(sanitizeSpeech("Implemented the changes:\n- Fixed the login bug\n- Added tests")).toBe(
++      "Fixed the login bug. Added tests.",
++    );
++    expect(sanitizeSpeech("Use the password `garden-lamp` to sign in.")).toBeUndefined();
++    expect(sanitizeSpeech("Use `garden-lamp` as the password.")).toBeUndefined();
++    expect(sanitizeSpeech("Set `DATABASE_PASSWORD=hunter2` in the .env file.")).toBeUndefined();
++    expect(sanitizeSpeech("**Password:**\n\n- `hunter2`")).toBeUndefined();
++    expect(sanitizeSpeech("- Sign-in code: 483927")).toBeUndefined();
++    expect(sanitizeSpeech('- ```text\n  echo "Service started."\n  ```')).toBeUndefined();
++  });
 +});
 diff --git a/apps/server/src/thread-live/VoiceReply.ts b/apps/server/src/thread-live/VoiceReply.ts
 new file mode 100644
-index 0000000..db31a74
+index 0000000..732d7b7
 --- /dev/null
 +++ b/apps/server/src/thread-live/VoiceReply.ts
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,124 @@
 +import type {
 +  OrchestrationV2Run,
 +  OrchestrationV2TurnItem,
@@ -6492,45 +6628,81 @@ index 0000000..db31a74
 +
 +// Authentication codes and recovery phrases may look like ordinary prose or short numbers.
 +const authenticationMaterial =
-+  /\b(?:PIN|passcode|OTP|(?:one[- ]time|verification|authentication|2FA|MFA|security|recovery|backup) codes?|(?:seed|mnemonic|recovery|backup) phrases?)\b/iu;
++  /\b(?:PIN|passcode|OTP|(?:one[- ]time|verification|authentication|2FA|MFA|security|recovery|backup|sign[- ]?in|log[- ]?in) codes?|(?:seed|mnemonic|recovery|backup) phrases?)\b/iu;
++const credentialMention =
++  /(?<![\p{L}\p{N}])(?:password|passwd|passphrase|secret|credential|(?:api|private|access)[ _-]?key|token|authorization)(?![\p{L}\p{N}])/iu;
++const credentialHeading =
++  /^(?:[-+*]\s+)?(?:password|passwd|passphrase|secret|credential|PIN|passcode|OTP|(?:api|private|access)[ _-]?key|(?:access|refresh|auth|bearer)[ _-]?token|(?:sign[- ]?in|log[- ]?in|verification|authentication|recovery|backup)[ _-]codes?)\s*:\s*$/iu;
 +
 +export function sanitizeSpeech(text: string): string | undefined {
 +  let fence: string | undefined;
++  const parts: string[] = [];
++  // A credential heading can put its value on a following line.
++  if (
++    text.split(/\r?\n/u).some((line) =>
++      credentialHeading.test(
++        line
++          .trim()
++          .replace(/^#{1,6}\s+/u, "")
++          .replaceAll(/[*_]/gu, "")
++          .trim(),
++      ),
++    )
++  )
++    return undefined;
 +  for (const raw of text.split(/\r?\n/u)) {
-+    const marker = raw.trimStart().match(/^(`{3,}|~{3,})(.*)$/u);
++    const line = raw.trim();
++    const bullet = line.match(/^(?:[-+*]|\d+[.)])\s+(.+)$/u);
++    const marker = (bullet?.[1] ?? line).match(/^(`{3,}|~{3,})(.*)$/u);
 +    if (marker?.[1] !== undefined) {
 +      if (fence === undefined) fence = marker[1];
 +      else if (marker[1].startsWith(fence) && marker[2]?.trim() === "") fence = undefined;
 +      continue;
 +    }
-+    if (fence !== undefined || /^(?: {4}|\t)/u.test(raw)) continue;
-+    const line = raw.trim();
-+    if (
-+      line === "" ||
-+      /[|<>\p{Cc}\p{Cf}]/u.test(line) ||
-+      /^(?:[#>]|[-+*]\s|\d+[.)]\s)/u.test(line)
-+    ) {
++    if (fence !== undefined || (bullet === null && /^(?: {4}|\t)/u.test(raw))) continue;
++    if (line === "" || /[|<>\p{Cc}\p{Cf}]/u.test(line) || /^[#>]/u.test(line)) continue;
++    // Do not turn inline credential values into spoken text; filenames are useful context.
++    if (credentialMention.test(line) && /[`_]/u.test(line)) {
++      const codes = [...line.matchAll(/`([^`]+)`/gu)];
++      if (
++        /_/u.test(line.replaceAll(/`[^`]+`/gu, "")) ||
++        codes.some((match) => !/^(?:[\w./-]+\.[a-z0-9]+|[a-z_$][\w$]*\(\))$/iu.test(match[1] ?? ""))
++      )
++        continue;
++    }
++    if (authenticationMaterial.test(line.replaceAll("_", " "))) continue;
++    // Discard the line if Markdown or secret scrubbing would leave an incomplete sentence.
++    const prose = (bullet?.[1] ?? line)
++      .replaceAll(/\[([^\]\r\n]+)\]\([^\s)]+\)/gu, "$1")
++      .replaceAll(/`([^`\r\n]{1,120})`/gu, "$1")
++      .replaceAll(/\*{1,2}([^*]+)\*{1,2}/gu, "$1");
++    if (/[`[\]\\*~]/u.test(prose) || unsafeProse.test(prose) || authenticationMaterial.test(prose))
++      continue;
++    const remaining = maxSpeechChars - parts.join(" ").length - (parts.length ? 1 : 0);
++    if (remaining <= 1) break;
++    const scrubbed = scrubFeedbackText(prose, [], remaining - (bullet ? 1 : 0));
++    if (scrubbed.text.includes("[redacted]")) continue;
++    if (bullet !== null && !scrubbed.cut && /\p{L}/u.test(scrubbed.text)) {
++      const item = scrubbed.text.trim();
++      parts.push(/[.!?。！？]["”’'»)]*$/u.test(item) ? item : `${item}.`);
 +      continue;
 +    }
-+    // Discard the line if Markdown or secret scrubbing would leave an incomplete sentence.
-+    const prose = line.replaceAll(/\*{1,2}([^*]+)\*{1,2}/gu, "$1");
-+    if (/[`[\]\\_*~]/u.test(prose) || unsafeProse.test(prose) || authenticationMaterial.test(prose))
-+      continue;
-+    const scrubbed = scrubFeedbackText(prose, [], maxSpeechChars);
-+    if (scrubbed.text.includes("[redacted]")) continue;
 +    const sentences: string[] = [];
 +    for (const { segment } of segmenter.segment(scrubbed.text)) {
 +      const sentence = segment.trim();
-+      if (!/\p{L}/u.test(sentence) || !/[.!?。！？]["”’'»)]*$/u.test(sentence)) break;
++      if (!/\p{L}/u.test(sentence)) break;
++      if (!/[.!?。！？]["”’'»)]*$/u.test(sentence)) {
++        if (!scrubbed.cut && /[`_[\]]/u.test(line))
++          sentences.push(scrubbed.text.length < remaining ? `${sentence}.` : sentence);
++        break;
++      }
 +      // The final segment of a cut line might end at an abbreviation or decimal point.
 +      if (scrubbed.cut && scrubbed.text.endsWith(segment)) break;
 +      sentences.push(sentence);
-+      if (sentences.length === 2) break;
 +    }
-+    // Keep the first prose line authoritative even when it cannot be rendered safely.
-+    return sentences.length > 0 ? sentences.join(" ") : undefined;
++    if (sentences.length > 0) parts.push(sentences.join(" "));
 +  }
-+  return undefined;
++  return parts.length > 0 ? parts.join(" ") : undefined;
 +}
 +
 +export const voiceReplyStatus = {
@@ -8623,3 +8795,96 @@ index 0000000..26b9e3b
    | typeof WS_METHODS.chatGptHandoffSubscribe
    | typeof WS_METHODS.cloudInstallRelayClient
    | typeof WS_METHODS.serverUpdateServerWithProgress
+--- a/apps/server/src/persistence/Migrations.ts
++++ b/apps/server/src/persistence/Migrations.ts
+@@ -147,6 +147,7 @@
+ import Migration0134 from "./Migrations/134_RefreshLinkLabelSearchText.ts";
+ import Migration0135 from "./Migrations/135_ScheduledTaskGateScript.ts";
+ import Migration0136 from "./Migrations/136_ThreadLive.ts";
++import Migration0137 from "./Migrations/137_ThreadLiveTailClaims.ts";
+ 
+ const migrationEntries = [
+   [1, "OrchestrationEvents", Migration0001],
+@@ -286,6 +287,7 @@
+   [134, "RefreshLinkLabelSearchText", Migration0134],
+   [135, "ScheduledTaskGateScript", Migration0135],
+   [136, "ThreadLive", Migration0136],
++  [137, "ThreadLiveTailClaims", Migration0137],
+ ] as const;
+ 
+ export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
+--- a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
++++ b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
+@@ -16561,7 +16561,7 @@
+             currentTurn.steerUuids.add(steerUuid);
+             currentTurn.pendingSteers.set(steerUuid, {
+               messageId,
+-              text: turnInput.message.text,
++              text: turnInput.displayText ?? turnInput.message.text,
+               liveQuery: existing,
+               pdfReservation,
+               appContextOffered,
+--- a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts
++++ b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts
+@@ -5668,16 +5668,18 @@
+         }),
+       );
+       const steerText = "Codeword: PELICAN. Remember it, I will ask for it later.";
++      const privateVoice = "Private voice decision: use SQLite.";
+       yield* harness.runtime.steerTurn({
+         threadId: harness.threadId,
+         runId: firstInput.runId,
+         providerThread: harness.providerThread,
+         providerTurnId,
++        displayText: steerText,
+         message: {
+           createdBy: "user",
+           creationSource: "web",
+           messageId: MessageId.make("unread-steer"),
+-          text: steerText,
++          text: `${steerText}\n\nPrior voice conversation: ${privateVoice}`,
+           attachments: [],
+         },
+       });
+@@ -5728,6 +5730,7 @@
+       );
+       assert.match(undelivered ?? "", /resend|send it again|re-send/i);
+       assert.include(undelivered, "PELICAN");
++      assert.notInclude(undelivered, privateVoice);
+     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+   );
+ 
+--- a/packages/provider-core/src/server/ProviderAdapter.ts
++++ b/packages/provider-core/src/server/ProviderAdapter.ts
+@@ -646,6 +646,8 @@
+   readonly providerThread: OrchestrationV2ProviderThread;
+   readonly providerTurnId: ProviderTurnId;
+   readonly message: ProviderAdapterV2TurnMessage;
++  /** Original user-visible text, without context added for the provider. */
++  readonly displayText?: string;
+   /** The selection sent with the message when it differs from the running turn's. */
+   readonly modelSelection?: ModelSelection;
+   /** The thread's MCP app notes; the adapter sends those the agent has not seen yet. */
+--- a/apps/server/src/orchestration-v2/ProviderTurnControlService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnControlService.ts
+@@ -456,6 +456,7 @@
+               runId: run.id,
+               providerThread: loaded.providerThread,
+               providerTurnId: loaded.providerTurn.id,
++              displayText: message.text,
+               ...(input.modelSelection === undefined
+                 ? {}
+                 : { modelSelection: input.modelSelection }),
+diff --git a/apps/server/src/persistence/Migrations/137_ThreadLiveTailClaims.ts b/apps/server/src/persistence/Migrations/137_ThreadLiveTailClaims.ts
+new file mode 100644
+index 0000000..656adc0
+--- /dev/null
++++ b/apps/server/src/persistence/Migrations/137_ThreadLiveTailClaims.ts
+@@ -0,0 +1,7 @@
++import * as Effect from "effect/Effect";
++import * as SqlClient from "effect/sql/SqlClient";
++
++export default Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++  yield* sql`DROP INDEX IF EXISTS thread_live_one_tail`;
++});
