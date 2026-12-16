@@ -1702,7 +1702,7 @@ index 95b80d3..7fdd5d7 100644
        ? Effect.logWarning("Failed to prune expired relay state", {
            failures: failures.map((failure) => failure._tag),
 diff --git a/infra/relay/src/worker.ts b/infra/relay/src/worker.ts
-index 54bbf8a..7c52b25 100644
+index 54bbf8a..013e141 100644
 --- a/infra/relay/src/worker.ts
 +++ b/infra/relay/src/worker.ts
 @@ -1,3 +1,4 @@
@@ -1718,7 +1718,7 @@ index 54bbf8a..7c52b25 100644
  import { accountIds } from "./accountIds.ts";
  import { dispatchRelay, healthRoutes, isolateHandler, isolateValue } from "./isolateRouter.ts";
  import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
-@@ -60,23 +62,50 @@ export class Api extends Cloudflare.Worker<Api, {}>()("Api") {}
+@@ -60,23 +62,57 @@ export class Api extends Cloudflare.Worker<Api, {}>()("Api") {}
  
  export const layer = Api.make(
    RelayDeploymentConfig.pipe(
@@ -1758,6 +1758,10 @@ index 54bbf8a..7c52b25 100644
 +          return yield* Effect.die(new Error("Expected an HTTPS relay origin at /_relay-origin"));
 +        }
 +        const originKey = originUrl ? yield* Config.Redacted("RELAY_ORIGIN_KEY") : undefined;
++        const unlimitedTunnels = yield* Config.Boolean("RELAY_UNLIMITED_TUNNELS").pipe(
++          Config.withDefault(false),
++          Effect.orElseSucceed(() => false),
++        );
 +        return {
 +          main: import.meta.filename,
 +          build: relayFastLaneBuild(
@@ -1765,7 +1769,10 @@ index 54bbf8a..7c52b25 100644
 +            RelayHttpApi.relayPublicMetadata(relayPublicOrigin),
 +            originUrl?.href,
 +          ),
-+          ...(originKey ? { env: { RELAY_ORIGIN_KEY: originKey } } : {}),
++          env: {
++            RELAY_UNLIMITED_TUNNELS: String(unlimitedTunnels),
++            ...(originKey ? { RELAY_ORIGIN_KEY: originKey } : {}),
++          },
 +          // Generated public assets are served before fetch.
 +          assets: {
 +            directory: "./relay-public",
@@ -1786,7 +1793,7 @@ index 54bbf8a..7c52b25 100644
      Effect.orDie,
    ),
    Effect.gen(function* () {
-@@ -139,9 +168,10 @@ export const layer = Api.make(
+@@ -139,9 +175,10 @@ export const layer = Api.make(
        hyperdriveId,
      });
      const hyperdrive = yield* Cloudflare.Hyperdrive.Connect(relayHyperdrive);
@@ -1799,7 +1806,7 @@ index 54bbf8a..7c52b25 100644
      });
  
      const managedEndpointTunnelBinding = yield* ManagedTunnelBinding.ManagedTunnel();
-@@ -358,8 +388,9 @@ export const layer = Api.make(
+@@ -358,8 +395,9 @@ export const layer = Api.make(
        },
      );
  
@@ -1811,7 +1818,7 @@ index 54bbf8a..7c52b25 100644
      const services = Layer.mergeAll(
        layerHostRequestRateLimiter,
        layerAgentActivityPublishRateLimiter,
-@@ -368,9 +399,20 @@ export const layer = Api.make(
+@@ -368,9 +406,20 @@ export const layer = Api.make(
        Layer.provideMerge(accounts.bearer),
        Layer.provideMerge(accounts.dpop),
        Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
@@ -1833,7 +1840,7 @@ index 54bbf8a..7c52b25 100644
  
      yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
        apnsDeliveryQueue,
-@@ -412,7 +454,7 @@ export const layer = Api.make(
+@@ -412,7 +461,7 @@ export const layer = Api.make(
        ).pipe(
          Effect.withSpan("relay.cron.prune_expired_state"),
          Observability.withSchemaErrorSpanAttributes,
@@ -1842,7 +1849,7 @@ index 54bbf8a..7c52b25 100644
        ),
      );
  
-@@ -435,24 +477,26 @@ export const layer = Api.make(
+@@ -435,24 +484,26 @@ export const layer = Api.make(
          isolateHandler,
        );
  
@@ -1882,7 +1889,7 @@ index 54bbf8a..7c52b25 100644
          ),
        ),
        mobileTelemetry: yield* router(
-@@ -469,7 +513,10 @@ export const layer = Api.make(
+@@ -469,7 +520,10 @@ export const layer = Api.make(
        mobile: yield* groupRouter(groups.mobile, RelayHttpApi.layerMobileApi),
        client: yield* groupRouter(groups.client, RelayHttpApi.layerClientApi),
        token: yield* groupRouter(groups.token, RelayHttpApi.layerTokenApi),
