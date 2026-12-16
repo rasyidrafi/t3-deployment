@@ -1,6 +1,10 @@
 :8080 {
 	root * /srv
 	encode zstd gzip
+	handle_path /_relay-origin/* {
+		header Cache-Control "private, no-store"
+		reverse_proxy relay-origin:8080
+	}
 	handle /assets/* {
 		file_server
 	}

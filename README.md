@@ -56,11 +56,15 @@ Deploying the web image does not update connected environment servers; update th
 
 The [relay router](self-host/relay/isolateRouter.ts) indexes methods and paths from the pinned API contract. Each Worker isolate compiles a route group on first use. Protected groups share a lazy service graph. Health, OAuth discovery and mobile telemetry load independently. The root redirect, unmatched paths and ordinary CORS preflights skip group compilation. Failed builds can retry.
 
-Both verification and deployment run [build-relay-docs](scripts/build-relay-docs) after installing dependencies. It renders Scalar and the OpenAPI spec locally. Cloudflare Static Assets serves `/docs` and `/openapi.json` before the Worker. Keep `.upstream/infra/relay/relay-public` limited to these two generated files and their header rules. The asset responses have no Worker-generated trace header.
+Both verification and deployment run [build-relay-docs](scripts/build-relay-docs) after installing dependencies. Cloudflare Static Assets serves `/docs`, `/openapi.json` and `/livez.json` before the Worker. `/health` checks live PostgreSQL connectivity.
 
 Keep request I/O inside handlers when updating the upstream pin. The shared router can hold Alchemy's lazy Drizzle proxy because it resolves the pool from the current event scope. Never capture a live connection, request, principal or execution context during router construction. The [isolation tests](self-host/relay/isolateRouter.test.ts) cover concurrent calls and database failure and recovery.
 
 After a rollout, compare equal traffic windows in Cloudflare Workers Analytics. Filter to the relay and `fetch` events. Compare CPU p50 and p95 for successful requests and divide `exceededResources` by all fetches. Include cold starts in the comparison. Local routing benchmarks exclude Cloudflare startup, network calls and database work.
+
+The optional [local relay origin](self-host/relay/localOrigin.ts) runs health, environment listing, DPoP token exchange, status and connect beside PostgreSQL. The Worker forwards those requests over the existing web tunnel. The origin runs the same authorization, proof verification and replay checks under the public relay URL. It also executes the database retention pass for each cron tick. The Worker handles account deletion, notices, tunnel cleanup and idle Live Activities when the origin indicates edge work is due.
+
+After the initial Worker deployment, set `RELAY_LOCAL_ORIGIN_URL` in `relay.env` to `https://<web-host>/_relay-origin` and set `RELAY_ORIGIN_KEY` privately with `openssl rand -hex 32`. Store the existing `relay_runtime` password in a private `.relay-db-password` file. [deploy-relay](scripts/deploy-relay) starts the origin, checks it through the tunnel and then uploads the Worker. Clear `RELAY_LOCAL_ORIGIN_URL` and redeploy the Worker to route its API directly again.
 
 ## Set up a new host
 

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/lock.sh
+
+umask 077
+origin_dir="$PWD/.relay-state/origin"
+mkdir -p "$origin_dir"
+staging=$(mktemp -d "$origin_dir/build.XXXXXXXX")
+trap 'rm -rf "$staging"' EXIT
+
+node --input-type=module - "$staging/runtime.env" <<'JS'
+import { readFileSync, writeFileSync } from "node:fs";
+import { parseEnv } from "node:util";
+
+const web = parseEnv(readFileSync(".env", "utf8"));
+const relay = parseEnv(readFileSync("relay.env", "utf8"));
+const origin = new URL(relay.RELAY_LOCAL_ORIGIN_URL);
+if (origin.href !== new URL("/_relay-origin", web.T3_WEB_URL).href || origin.protocol !== "https:") {
+  throw new Error("RELAY_LOCAL_ORIGIN_URL must point to /_relay-origin on the web deployment");
+}
+if (!/^[0-9a-f]{64}$/.test(relay.RELAY_ORIGIN_KEY ?? "")) {
+  throw new Error("Set RELAY_ORIGIN_KEY to 32 random bytes encoded as hex");
+}
+
+const state = (name) =>
+  JSON.parse(readFileSync(`.relay-state/T3CodeRelay/prod/${name}.json`, "utf8")).attr;
+const mint = state("CloudMintKeyPair");
+const apns = state("ApnsDeliveryJobSigningSecret");
+const db = new URL("postgresql://relay_runtime@postgres:5432/relay");
+db.password = readFileSync(".relay-db-password", "utf8").trim();
+if (!db.password) throw new Error("Set .relay-db-password to the relay_runtime password");
+
+const settings = {
+  RELAY_PUBLIC_ORIGIN: new URL(web.T3_RELAY_URL).origin,
+  RELAY_DB_URL: db.href,
+  RELAY_ORIGIN_KEY: relay.RELAY_ORIGIN_KEY,
+  RELAY_MINT_PRIVATE_KEY: mint.privateKey.__redacted__,
+  RELAY_MINT_PUBLIC_KEY: mint.publicKey,
+  RELAY_APNS_JOB_SIGNING_SECRET: apns.text.__redacted__,
+  RELAY_TUNNEL_ZONE_NAME: relay.RELAY_TUNNEL_ZONE_NAME,
+  CLERK_SECRET_KEY: relay.CLERK_SECRET_KEY,
+  CLERK_PUBLISHABLE_KEY: relay.CLERK_PUBLISHABLE_KEY,
+  CLERK_JWT_AUDIENCE: relay.CLERK_JWT_AUDIENCE,
+};
+for (const [name, value] of Object.entries(settings)) {
+  if (typeof value !== "string" || !value) throw new Error(`Missing relay origin setting ${name}`);
+}
+const optionalEdgeWork = relay.APNS_ENABLED !== "false" ||
+  [relay.RELAY_TUNNEL_CLEANUP_MODE, relay.RELAY_LEGACY_TUNNEL_CLEANUP_MODE].some(
+    (value) => value && value.trim() !== "off",
+  );
+settings.RELAY_EDGE_MAINTENANCE = String(optionalEdgeWork);
+settings.RELAY_CLERK_ACCOUNT_IDS = relay.RELAY_CLERK_ACCOUNT_IDS ?? "";
+writeFileSync(
+  process.argv[2],
+  Object.entries(settings).map(([key, value]) => `${key}=${JSON.stringify(value)}\n`).join(""),
+  { mode: 0o600 },
+);
+JS
+
+build_args=(
+  --target=node --format=esm --outfile "$staging/relay.mjs"
+  --external 'cloudflare:*' --external '@alchemy.run/frontend-frameworks/*'
+  --external '@vitejs/devtools/*'
+)
+bun build "${build_args[@]}" .upstream/infra/relay/src/localOrigin.ts
+chmod 644 "$staging/relay.mjs"
+mv -T "$staging/relay.mjs" "$origin_dir/relay.mjs"
+mv -T "$staging/runtime.env" "$origin_dir/runtime.env"
+
+docker compose up -d --wait --wait-timeout 65 --no-deps --no-build --force-recreate relay-origin
+docker compose up -d --wait --wait-timeout 30 --no-deps --no-build web
+docker compose exec -T web caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+
+# Check the actual public tunnel through the same route the edge will use.
+node --env-file=relay.env -e '
+  const url = process.env.RELAY_LOCAL_ORIGIN_URL + "/health";
+  const res = await fetch(url, {
+    headers: { "x-t3-relay-origin-key": process.env.RELAY_ORIGIN_KEY },
+    redirect: "error",
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok || (await res.json()).service !== "relay") {
+    throw new Error("Relay origin is unhealthy through the public tunnel");
+  }
+  const unauthenticated = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(10000) });
+  if (unauthenticated.status !== 404) {
+    throw new Error("Relay origin accepted a request without its hop key");
+  }
+'

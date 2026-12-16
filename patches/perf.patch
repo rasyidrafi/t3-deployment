@@ -805,8 +805,41 @@ index 625ce46c..1687d671 100644
          Effect.provideService(Signature.Signature, signature),
          Effect.mapError(
            (cause) =>
+diff --git a/infra/relay/src/environments/HostRequests.ts b/infra/relay/src/environments/HostRequests.ts
+index cec04f8..556248c 100644
+--- a/infra/relay/src/environments/HostRequests.ts
++++ b/infra/relay/src/environments/HostRequests.ts
+@@ -423,6 +423,14 @@ export class HostRequests extends Context.Service<
+ const decodeCreatePayload = Schema.decodeUnknownEffect(RelayHostRequestCreateProofPayload);
+ const decodeLinkPayload = Schema.decodeUnknownEffect(RelayEnvironmentLinkProofPayload);
+ 
++export const pruneExpiredHostRequests = Effect.gen(function* () {
++  const store = yield* HostRequestStore;
++  const now = yield* DateTime.now;
++  return yield* store.deleteExpiredBefore(
++    DateTime.formatIso(DateTime.subtract(now, RETENTION_AFTER_EXPIRY)),
++  );
++}).pipe(Effect.withSpan("relay.host_requests.prune_expired"));
++
+ const make = Effect.gen(function* () {
+   const store = yield* HostRequestStore;
+   const addresses = yield* AccountAddresses;
+@@ -724,11 +732,8 @@ const make = Effect.gen(function* () {
+     },
+   );
+ 
+-  const pruneExpired = DateTime.now.pipe(
+-    Effect.flatMap((now) =>
+-      store.deleteExpiredBefore(DateTime.formatIso(DateTime.subtract(now, RETENTION_AFTER_EXPIRY))),
+-    ),
+-    Effect.withSpan("relay.host_requests.prune_expired"),
++  const pruneExpired = pruneExpiredHostRequests.pipe(
++    Effect.provideService(HostRequestStore, store),
+   );
+ 
+   return HostRequests.of({ create, poll, cancel, link, list, approve, reject, pruneExpired });
 diff --git a/infra/relay/src/http/Api.ts b/infra/relay/src/http/Api.ts
-index b57593d..3a5a503 100644
+index b57593d..807426e 100644
 --- a/infra/relay/src/http/Api.ts
 +++ b/infra/relay/src/http/Api.ts
 @@ -31,6 +31,7 @@ import {
@@ -916,7 +949,36 @@ index b57593d..3a5a503 100644
  export const layerHealthApi = HttpApiBuilder.group(
    RelayApi,
    "health",
-@@ -1343,13 +1349,15 @@ export const layerDpopClientApi = HttpApiBuilder.group(
+@@ -1055,6 +1061,12 @@ export const layerHostEnrollmentApi = HttpApiBuilder.group(
+   }),
+ );
+ 
++export const listEnvironmentsHandler = (links: EnvironmentLinks.EnvironmentLinks["Service"]) =>
++  Effect.fn("relay.api.client.listEnvironments")(function* () {
++    const { userId } = yield* RelayClientPrincipal;
++    return { environments: yield* links.listForUser({ userId }) };
++  }, mapRelayCommonApiErrors("not_authorized"));
++
+ export const layerClientApi = HttpApiBuilder.group(
+   RelayApi,
+   "client",
+@@ -1107,14 +1119,7 @@ export const layerClientApi = HttpApiBuilder.group(
+           mapRelayCommonApiErrors("not_authorized"),
+         ),
+       )
+-      .handle(
+-        "listEnvironments",
+-        Effect.fn("relay.api.client.listEnvironments")(function* () {
+-          const { userId } = yield* RelayClientPrincipal;
+-          const environments = yield* links.listForUser({ userId });
+-          return { environments };
+-        }, mapRelayCommonApiErrors("not_authorized")),
+-      )
++      .handle("listEnvironments", listEnvironmentsHandler(links))
+       .handle(
+         "listDevices",
+         Effect.fn("relay.api.client.listDevices")(function* () {
+@@ -1343,13 +1348,15 @@ export const layerDpopClientApi = HttpApiBuilder.group(
              if (!requestedThumbprint || requestedThumbprint !== proofKeyThumbprint) {
                return yield* new HttpApiError.Unauthorized({});
              }
@@ -936,7 +998,7 @@ index b57593d..3a5a503 100644
                ...(payload.deviceId ? { deviceId: payload.deviceId } : {}),
              });
            },
-@@ -1390,13 +1398,14 @@ export const layerDpopClientApi = HttpApiBuilder.group(
+@@ -1390,13 +1397,14 @@ export const layerDpopClientApi = HttpApiBuilder.group(
              const { params } = args;
              const { userId, token } = yield* RelayClientPrincipal;
              const proofKeyThumbprint = yield* requireDpopPrincipalScope("environment:status");
@@ -954,7 +1016,7 @@ index b57593d..3a5a503 100644
            },
            mapRelayCommonApiErrors("invalid_dpop"),
            mapErrorTags({
-@@ -1994,24 +2003,31 @@ const requireDpopPrincipalScope = Effect.fn("relay.api.require_dpop_principal_sc
+@@ -1994,24 +2002,31 @@ const requireDpopPrincipalScope = Effect.fn("relay.api.require_dpop_principal_sc
    return principal.proofKeyThumbprint;
  });
  
@@ -994,7 +1056,7 @@ index b57593d..3a5a503 100644
      expectedThumbprint,
      ...(options?.expectedAccessToken ? { expectedAccessToken: options.expectedAccessToken } : {}),
    });
-@@ -2020,18 +2036,10 @@ const requireDpopThumbprint = Effect.fn("relay.api.require_dpop_thumbprint")(fun
+@@ -2020,18 +2035,10 @@ const requireDpopThumbprint = Effect.fn("relay.api.require_dpop_thumbprint")(fun
  const requireDpopProof = Effect.fn("relay.api.require_dpop_proof")(function* (options?: {
    readonly expectedAccessToken?: string;
  }) {
@@ -1015,12 +1077,91 @@ index b57593d..3a5a503 100644
      ...(options?.expectedAccessToken ? { expectedAccessToken: options.expectedAccessToken } : {}),
    });
  });
+diff --git a/infra/relay/src/http/fastLane.test.ts b/infra/relay/src/http/fastLane.test.ts
+new file mode 100644
+index 0000000..30fb2c1
+--- /dev/null
++++ b/infra/relay/src/http/fastLane.test.ts
+@@ -0,0 +1,73 @@
++import { afterEach, expect, it, vi } from "vite-plus/test";
++
++import { relayPublicMetadata } from "./Api.ts";
++import { installRelayFastLane } from "./fastLane.ts";
++
++const issuer = "https://relay.example.com";
++const origin = "https://app.example.com/_relay-origin";
++
++class Bridge {
++  readonly env = { RELAY_ORIGIN_KEY: "transport-key" };
++  fetch(_request: Request) {
++    return Promise.resolve(new Response("worker"));
++  }
++  scheduled(_event: unknown) {
++    return Promise.resolve();
++  }
++}
++
++afterEach(() => vi.unstubAllGlobals());
++
++it("runs public handlers before the original bridge starts", async () => {
++  class TestBridge extends Bridge {}
++  installRelayFastLane(TestBridge, relayPublicMetadata(issuer));
++  const worker = new TestBridge();
++  const root = await worker.fetch(new Request(issuer));
++  expect(root.status).toBe(302);
++  expect(root.headers.get("location")).toBe("/docs");
++  expect(await (await worker.fetch(new Request(issuer + "/v1/client/devices"))).text()).toBe("worker");
++});
++
++it("forwards only supported application paths with the public credentials and private hop key", async () => {
++  class TestBridge extends Bridge {}
++  const forward = vi.fn<typeof fetch>().mockResolvedValue(new Response("origin"));
++  vi.stubGlobal("fetch", forward);
++  installRelayFastLane(TestBridge, relayPublicMetadata(issuer), origin);
++  const worker = new TestBridge();
++  const path = "/v1/environments/env%3Aone/status";
++  const response = await worker.fetch(new Request(issuer + path, {
++    method: "POST",
++    headers: { authorization: "DPoP test-token", dpop: "proof", "x-t3-relay-origin-key": "ignored" },
++  }));
++  expect(await response.text()).toBe("origin");
++  const [url, init] = forward.mock.calls[0] ?? [];
++  expect(url).toBe(origin + path);
++  expect(init?.redirect).toBe("manual");
++  expect(new Headers(init?.headers).get("x-t3-relay-origin-key")).toBe("transport-key");
++  expect(new Headers(init?.headers).get("x-t3-relay-origin-path")).toBe(path);
++  expect(new Headers(init?.headers).get("authorization")).toBe("DPoP test-token");
++  expect(new Headers(init?.headers).get("dpop")).toBe("proof");
++  expect(await (await worker.fetch(new Request(issuer + "/v1/client/devices"))).text()).toBe("worker");
++  expect(forward).toHaveBeenCalledTimes(1);
++});
++
++it("runs the edge maintenance when the origin signals pending work or fails", async () => {
++  const edge = vi.fn();
++  class TestBridge extends Bridge {
++    override async scheduled(_event: unknown) {
++      edge();
++    }
++  }
++  const forward = vi.fn<typeof fetch>()
++    .mockResolvedValueOnce(new Response(null, { status: 204 }))
++    .mockResolvedValueOnce(new Response(null, { status: 202 }))
++    .mockRejectedValueOnce(new Error("origin down"));
++  vi.stubGlobal("fetch", forward);
++  installRelayFastLane(TestBridge, relayPublicMetadata(issuer), origin);
++  const worker = new TestBridge();
++  await worker.scheduled({});
++  await worker.scheduled({});
++  await worker.scheduled({});
++  expect(forward).toHaveBeenCalledTimes(3);
++  expect(edge).toHaveBeenCalledTimes(2);
++});
 diff --git a/infra/relay/src/http/fastLane.ts b/infra/relay/src/http/fastLane.ts
 new file mode 100644
-index 00000000..5e5d01fc
+index 0000000..5481b89
 --- /dev/null
 +++ b/infra/relay/src/http/fastLane.ts
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,148 @@
 +import type { relayPublicMetadata } from "./Api.ts";
 +
 +export const RELAY_CORS_OPTIONS = {
@@ -1093,12 +1234,88 @@ index 00000000..5e5d01fc
 +    return new Response(document.body, { headers: document.headers });
 +  };
 +}
++
++// The edge still owns the public Relay API URL. Only these handlers have
++// equivalents on the local origin, which verifies the original credentials.
++const localEnvironmentOperation = /^\/v1\/environments\/[^/]+\/(?:status|connect)$/u;
++
++function isLocalRelayRequest(request: Request) {
++  const { pathname } = new URL(request.url);
++  return (
++    ((request.method === "GET" || request.method === "HEAD") &&
++      (pathname === "/health" || pathname === "/v1/environments")) ||
++    (request.method === "POST" &&
++      (pathname === "/v1/client/dpop-token" || localEnvironmentOperation.test(pathname)))
++  );
++}
++
++interface RelayEntrypoint {
++  readonly env: { readonly RELAY_ORIGIN_KEY?: string };
++  fetch(request: Request): Response | Promise<Response>;
++  scheduled(event: unknown): void | Promise<void>;
++}
++
++export function installRelayFastLane(
++  entrypoint: { readonly prototype: RelayEntrypoint },
++  metadata: ReturnType<typeof relayPublicMetadata>,
++  originUrl?: string,
++) {
++  const fastLane = createRelayFastLane(metadata);
++  const origin = originUrl ? new URL(originUrl) : undefined;
++  const prototype = entrypoint.prototype;
++  const originalFetch = prototype.fetch;
++  const originalScheduled = prototype.scheduled;
++
++  const originRequest = (
++    origin: URL,
++    path: string,
++    key: string,
++    request?: Request,
++  ): Promise<Response> => {
++    const target = origin.href + path;
++    const headers = new Headers(request?.headers);
++    headers.delete("host");
++    headers.set("x-t3-relay-origin-key", key);
++    headers.set("x-t3-relay-origin-path", path);
++    return fetch(target, {
++      method: request?.method ?? "POST",
++      headers,
++      body: request?.body ?? null,
++      redirect: "manual",
++      signal: request?.signal ?? AbortSignal.timeout(20_000),
++    });
++  };
++
++  prototype.fetch = function (request) {
++    const publicResponse = fastLane(request);
++    if (publicResponse) return publicResponse;
++    const key = this.env.RELAY_ORIGIN_KEY;
++    if (origin && key && isLocalRelayRequest(request)) {
++      const { pathname, search } = new URL(request.url);
++      return originRequest(origin, pathname + search, key, request).catch(() =>
++        new Response(null, { status: 503 }),
++      );
++    }
++    return originalFetch.call(this, request);
++  };
++
++  if (origin) {
++    prototype.scheduled = async function (event) {
++      const key = this.env.RELAY_ORIGIN_KEY;
++      if (key) {
++        const result = await originRequest(origin, "/__maintenance", key).catch(() => undefined);
++        if (result?.status === 204) return;
++      }
++      return originalScheduled.call(this, event);
++    };
++  }
++}
 diff --git a/infra/relay/src/http/fastLaneBuild.ts b/infra/relay/src/http/fastLaneBuild.ts
 new file mode 100644
-index 00000000..5b59c5f8
+index 0000000..35cf24f
 --- /dev/null
 +++ b/infra/relay/src/http/fastLaneBuild.ts
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,55 @@
 +import type { WorkerProps } from "@alchemy.run/cloudflare";
 +
 +import type { relayPublicMetadata } from "./Api.ts";
@@ -1107,15 +1324,12 @@ index 00000000..5b59c5f8
 +//   import * as userEntry from "\0distilled:user-entry:\0virtual:alchemy-entry:worker";
 +//   export * from "...";
 +//   export default userEntry.default ?? {};
-+// The bridge installs queue/scheduled/fetch handlers as PROTOTYPE methods on
-+// its WorkerBridge class ("native script validation detects the handler set
-+// there"). Wrapping via subclass + prototype copy still fails Cloudflare's
-+// validator (it inspects the entry class's own prototype chain at load).
-+// Instead, MUTATE the bridge prototype's fetch in place: same class object,
-+// handlers intact, public fetches short-circuit before Effect init.
++// Keep the original entrypoint class for workerd's handler validation and
++// install the lightweight handlers on its prototype before the first event.
 +export function relayFastLaneBuild(
 +  nativeModule: string,
 +  metadata: ReturnType<typeof relayPublicMetadata>,
++  origin?: string,
 +): NonNullable<WorkerProps["build"]> {
 +  const shimId = "\0distilled:worker-entry:\0virtual:alchemy-entry:worker";
 +  const userEntryId = "\0distilled:user-entry:\0virtual:alchemy-entry:worker";
@@ -1134,19 +1348,9 @@ index 00000000..5b59c5f8
 +            }
 +            return code.replace(
 +              shimDefault,
-+              `import { createRelayFastLane } from ${JSON.stringify(nativeModule)};
-+const tryRelayFastLane = createRelayFastLane(${JSON.stringify(metadata)});
-+const bridgeDefault = userEntry.default ?? {};
-+const bridgeProto = bridgeDefault.constructor.prototype;
-+const originalFetch = bridgeProto.fetch;
-+Object.defineProperty(bridgeProto, "fetch", {
-+  value: function (request) {
-+    return tryRelayFastLane(request) ?? originalFetch.call(this, request);
-+  },
-+  writable: true,
-+  configurable: true,
-+});
-+export default bridgeDefault;`,
++              `import { installRelayFastLane } from ${JSON.stringify(nativeModule)};
++installRelayFastLane(userEntry.default, ${JSON.stringify(metadata)}, ${JSON.stringify(origin)});
++export default userEntry.default;`,
 +            );
 +          },
 +          generateBundle(_options, bundle) {
@@ -1168,7 +1372,7 @@ index 00000000..5b59c5f8
 +  };
 +}
 diff --git a/infra/relay/src/runtime.ts b/infra/relay/src/runtime.ts
-index 95b80d3..f56af0f 100644
+index 95b80d3..7fdd5d7 100644
 --- a/infra/relay/src/runtime.ts
 +++ b/infra/relay/src/runtime.ts
 @@ -82,6 +82,13 @@ const layerRelayApi = Layer.mergeAll(
@@ -1212,8 +1416,36 @@ index 95b80d3..f56af0f 100644
  );
  
  export const layerRelayHttpApp = Layer.mergeAll(
+@@ -177,12 +181,12 @@ export const makeRelayHttpEffect = <E, R>(layerApp: Layer.Layer<RelayHttpAppProv
+     ),
+   );
+ 
+-export const runRelayCronPrune = Effect.partition(
++export const relayCronPruneFailures = Effect.partition(
+   [
+     DpopProofs.DpopProofReplay.use((proofs) => proofs.pruneExpired),
+     AgentActivityRows.AgentActivityRows.use((rows) => rows.prune),
+     DeliveryAttempts.DeliveryAttempts.use((attempts) => attempts.pruneExpired),
+-    HostRequests.HostRequests.use((requests) => requests.pruneExpired),
++    HostRequests.pruneExpiredHostRequests,
+     LiveActivities.LiveActivities.use((activities) => activities.clearExpiredAggregates),
+     Devices.Devices.use((devices) => devices.pruneTokenless),
+     EnvironmentLinks.EnvironmentLinks.use((links) => links.pruneRevoked),
+@@ -190,8 +194,10 @@ export const runRelayCronPrune = Effect.partition(
+   ],
+   (cleanup) => Unify.unify(cleanup),
+   { concurrency: "unbounded" },
+-).pipe(
+-  Effect.flatMap(([, failures]) =>
++).pipe(Effect.map(([, failures]) => failures));
++
++export const runRelayCronPrune = relayCronPruneFailures.pipe(
++  Effect.flatMap((failures) =>
+     failures.length > 0
+       ? Effect.logWarning("Failed to prune expired relay state", {
+           failures: failures.map((failure) => failure._tag),
 diff --git a/infra/relay/src/worker.ts b/infra/relay/src/worker.ts
-index 54bbf8a..a60a3fb 100644
+index 54bbf8a..7c52b25 100644
 --- a/infra/relay/src/worker.ts
 +++ b/infra/relay/src/worker.ts
 @@ -1,3 +1,4 @@
@@ -1229,23 +1461,75 @@ index 54bbf8a..a60a3fb 100644
  import { accountIds } from "./accountIds.ts";
  import { dispatchRelay, healthRoutes, isolateHandler, isolateValue } from "./isolateRouter.ts";
  import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
-@@ -60,9 +62,13 @@ export class Api extends Cloudflare.Worker<Api, {}>()("Api") {}
+@@ -60,23 +62,50 @@ export class Api extends Cloudflare.Worker<Api, {}>()("Api") {}
  
  export const layer = Api.make(
    RelayDeploymentConfig.pipe(
 -    Effect.map(({ relayPublicDomain }) => ({
-+    Effect.map(({ relayPublicDomain, relayPublicOrigin }) => ({
-       main: import.meta.filename,
+-      main: import.meta.filename,
 -      // Only the generated docs and OpenAPI spec are static. All misses reach fetch.
-+      build: relayFastLaneBuild(
-+        fileURLToPath(new URL("./http/fastLane.ts", import.meta.url)),
-+        RelayHttpApi.relayPublicMetadata(relayPublicOrigin),
-+      ),
-+      // Generated public assets are served before fetch.
-       assets: {
-         directory: "./relay-public",
-         htmlHandling: "drop-trailing-slash" as const,
-@@ -139,9 +145,10 @@ export const layer = Api.make(
+-      assets: {
+-        directory: "./relay-public",
+-        htmlHandling: "drop-trailing-slash" as const,
+-        notFoundHandling: "none" as const,
+-      },
+-      compatibility: {
+-        date: "2026-05-22",
+-        flags: ["nodejs_compat"],
+-      },
+-      // Place the relay near the PostgreSQL tunnel connector.
+-      placement: { region: "aws:ap-south-1" },
+-      domain: relayPublicDomain,
+-      observability: { enabled: false },
+-    })),
++    Effect.flatMap(({ relayPublicDomain, relayPublicOrigin }) =>
++      Effect.gen(function* () {
++        const localOrigin = yield* Config.String("RELAY_LOCAL_ORIGIN_URL").pipe(
++          Config.withDefault(""),
++        );
++        const originUrl = localOrigin ? new URL(localOrigin) : undefined;
++        if (
++          originUrl &&
++          (originUrl.protocol !== "https:" ||
++            originUrl.origin === relayPublicOrigin ||
++            originUrl.pathname !== "/_relay-origin" ||
++            originUrl.username ||
++            originUrl.password ||
++            originUrl.search ||
++            originUrl.hash)
++        ) {
++          return yield* Effect.die(new Error("Expected an HTTPS relay origin at /_relay-origin"));
++        }
++        const originKey = originUrl ? yield* Config.Redacted("RELAY_ORIGIN_KEY") : undefined;
++        return {
++          main: import.meta.filename,
++          build: relayFastLaneBuild(
++            fileURLToPath(new URL("./http/fastLane.ts", import.meta.url)),
++            RelayHttpApi.relayPublicMetadata(relayPublicOrigin),
++            originUrl?.href,
++          ),
++          ...(originKey ? { env: { RELAY_ORIGIN_KEY: originKey } } : {}),
++          // Generated public assets are served before fetch.
++          assets: {
++            directory: "./relay-public",
++            htmlHandling: "drop-trailing-slash" as const,
++            notFoundHandling: "none" as const,
++          },
++          compatibility: {
++            date: "2026-05-22",
++            flags: ["nodejs_compat"],
++          },
++          // Place the relay near the PostgreSQL tunnel connector.
++          placement: { region: "aws:ap-south-1" },
++          domain: relayPublicDomain,
++          observability: { enabled: false },
++        };
++      }),
++    ),
+     Effect.orDie,
+   ),
+   Effect.gen(function* () {
+@@ -139,9 +168,10 @@ export const layer = Api.make(
        hyperdriveId,
      });
      const hyperdrive = yield* Cloudflare.Hyperdrive.Connect(relayHyperdrive);
@@ -1258,7 +1542,7 @@ index 54bbf8a..a60a3fb 100644
      });
  
      const managedEndpointTunnelBinding = yield* ManagedTunnelBinding.ManagedTunnel();
-@@ -358,8 +365,9 @@ export const layer = Api.make(
+@@ -358,8 +388,9 @@ export const layer = Api.make(
        },
      );
  
@@ -1270,7 +1554,7 @@ index 54bbf8a..a60a3fb 100644
      const services = Layer.mergeAll(
        layerHostRequestRateLimiter,
        layerAgentActivityPublishRateLimiter,
-@@ -368,9 +376,20 @@ export const layer = Api.make(
+@@ -368,9 +399,20 @@ export const layer = Api.make(
        Layer.provideMerge(accounts.bearer),
        Layer.provideMerge(accounts.dpop),
        Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
@@ -1292,7 +1576,7 @@ index 54bbf8a..a60a3fb 100644
  
      yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
        apnsDeliveryQueue,
-@@ -412,7 +431,7 @@ export const layer = Api.make(
+@@ -412,7 +454,7 @@ export const layer = Api.make(
        ).pipe(
          Effect.withSpan("relay.cron.prune_expired_state"),
          Observability.withSchemaErrorSpanAttributes,
@@ -1301,7 +1585,7 @@ index 54bbf8a..a60a3fb 100644
        ),
      );
  
-@@ -435,24 +454,26 @@ export const layer = Api.make(
+@@ -435,24 +477,26 @@ export const layer = Api.make(
          isolateHandler,
        );
  
@@ -1341,7 +1625,7 @@ index 54bbf8a..a60a3fb 100644
          ),
        ),
        mobileTelemetry: yield* router(
-@@ -469,7 +490,10 @@ export const layer = Api.make(
+@@ -469,7 +513,10 @@ export const layer = Api.make(
        mobile: yield* groupRouter(groups.mobile, RelayHttpApi.layerMobileApi),
        client: yield* groupRouter(groups.client, RelayHttpApi.layerClientApi),
        token: yield* groupRouter(groups.token, RelayHttpApi.layerTokenApi),

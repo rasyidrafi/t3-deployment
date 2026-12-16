@@ -12,6 +12,29 @@ services:
         VITE_CLERK_CLI_OAUTH_CLIENT_ID: ${CLERK_CLI_OAUTH_CLIENT_ID:-}
     ports:
       - "127.0.0.1:${T3_WEB_PORT:-5734}:8080"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    restart: unless-stopped
+  relay-origin:
+    image: node:26.14.0-bookworm
+    profiles: [relay-origin]
+    user: node
+    command: ["node", "/relay.mjs"]
+    env_file:
+      - path: .relay-state/origin/runtime.env
+        required: false
+    volumes:
+      - ./.relay-state/origin/relay.mjs:/relay.mjs:ro
+    mem_limit: 512m
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8080/health', {headers: {'x-t3-relay-origin-key': process.env.RELAY_ORIGIN_KEY}}).then(r => { if (!r.ok) process.exitCode = 1 })"
+      interval: 3s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
   postgres:
     image: postgres:17-alpine
