@@ -469,48 +469,72 @@ index 00000000..5e5d01fc
 +}
 diff --git a/infra/relay/src/http/fastLaneBuild.ts b/infra/relay/src/http/fastLaneBuild.ts
 new file mode 100644
-index 00000000..67e5038c
+index 00000000..5b59c5f8
 --- /dev/null
 +++ b/infra/relay/src/http/fastLaneBuild.ts
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,68 @@
 +import type { WorkerProps } from "@alchemy.run/cloudflare";
 +
 +import type { relayPublicMetadata } from "./Api.ts";
 +
-+// Alchemy beta.88 generates this entry for Effect Workers. Preserve its named
-+// exports, binding setup and scheduled/queue prototype methods.
++// Alchemy beta.88 wraps the Effect Worker entry in a distilled shim:
++//   import * as userEntry from "\0distilled:user-entry:\0virtual:alchemy-entry:worker";
++//   export * from "...";
++//   export default userEntry.default ?? {};
++// The bridge installs queue/scheduled/fetch handlers as PROTOTYPE methods on
++// its WorkerBridge class ("native script validation detects the handler set
++// there"). Wrapping via subclass + prototype copy still fails Cloudflare's
++// validator (it inspects the entry class's own prototype chain at load).
++// Instead, MUTATE the bridge prototype's fetch in place: same class object,
++// handlers intact, public fetches short-circuit before Effect init.
 +export function relayFastLaneBuild(
 +  nativeModule: string,
 +  metadata: ReturnType<typeof relayPublicMetadata>,
 +): NonNullable<WorkerProps["build"]> {
-+  const entryId = "\0virtual:alchemy-entry:worker";
-+  const bridgeExport = "export default makeWorkerBridge(WorkerEntrypoint, meta);";
++  const shimId = "\0distilled:worker-entry:\0virtual:alchemy-entry:worker";
++  const userEntryId = "\0distilled:user-entry:\0virtual:alchemy-entry:worker";
++  const shimDefault = "export default userEntry.default ?? {};";
 +  return {
 +    input: {
 +      plugins: [
 +        {
 +          name: "relay-fast-lane",
 +          transform(code, id) {
-+            if (id !== entryId) return;
-+            if (!code.includes(bridgeExport)) {
-+              this.error("Expected Alchemy's Effect Worker bridge export");
++            if (id !== shimId) return;
++            if (!code.includes(shimDefault)) {
++              this.error(
++                `Expected Alchemy's worker shim default export. Got: ${JSON.stringify(code.slice(0, 2000))}`,
++              );
 +            }
 +            return code.replace(
-+              bridgeExport,
++              shimDefault,
 +              `import { createRelayFastLane } from ${JSON.stringify(nativeModule)};
 +const tryRelayFastLane = createRelayFastLane(${JSON.stringify(metadata)});
-+export default class RelayWorker extends makeWorkerBridge(WorkerEntrypoint, meta) {
-+  fetch(request) {
-+    return tryRelayFastLane(request) ?? super.fetch(request);
-+  }
-+}`,
++const bridgeDefault = userEntry.default ?? {};
++const bridgeProto = bridgeDefault.constructor.prototype;
++const originalFetch = bridgeProto.fetch;
++Object.defineProperty(bridgeProto, "fetch", {
++  value: function (request) {
++    return tryRelayFastLane(request) ?? originalFetch.call(this, request);
++  },
++  writable: true,
++  configurable: true,
++});
++export default bridgeDefault;`,
 +            );
 +          },
 +          generateBundle(_options, bundle) {
-+            const hasEntry = Object.values(bundle).some(
-+              (chunk) => chunk.type === "chunk" && chunk.isEntry && chunk.facadeModuleId === entryId,
-+            );
-+            if (!hasEntry) this.error("Expected Alchemy's generated relay Worker entry");
++            const chunks = Object.values(bundle).filter((chunk) => chunk.type === "chunk");
++            const hasEntry = chunks.some((chunk) => chunk.isEntry && chunk.facadeModuleId === shimId);
++            if (!hasEntry) {
++              const detail = chunks
++                .map(
++                  (chunk) =>
++                    `${chunk.fileName} entry=${String(chunk.isEntry)} facade=${JSON.stringify(chunk.facadeModuleId)}`,
++                )
++                .join("; ");
++              this.error(`Expected Alchemy's generated relay Worker entry. Chunks: ${detail}`);
++            }
 +          },
 +        },
 +      ],
