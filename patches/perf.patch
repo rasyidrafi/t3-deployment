@@ -541,8 +541,65 @@ index 00000000..5b59c5f8
 +    },
 +  };
 +}
+diff --git a/infra/relay/src/runtime.ts b/infra/relay/src/runtime.ts
+index 95b80d3..38de223 100644
+--- a/infra/relay/src/runtime.ts
++++ b/infra/relay/src/runtime.ts
+@@ -82,6 +82,14 @@ const layerRelayApi = Layer.mergeAll(
+   RelayHttpApi.layerHostEnrollmentApi,
+ );
+ 
++export const layerRelayEnvironmentAccess = Layer.empty.pipe(
++  Layer.provideMerge(EnvironmentConnector.layer),
++  Layer.provideMerge(DpopProofs.layer),
++  Layer.provideMerge(RelayTokens.layer.pipe(Layer.provideMerge(CloudMintSigner.layer))),
++  Layer.provideMerge(Layer.mergeAll(EnvironmentLinks.layer, ManagedEndpointAllocations.layer)),
++  Layer.provideMerge(layerWebcrypto),
++);
++
+ /**
+  * Full relay domain runtime composed from only its external boundaries
+  * (`RelayDb`, `RelayConfiguration`, `IdentityProvider`, `HttpClient`,
+@@ -91,7 +99,6 @@ const layerRelayApi = Layer.mergeAll(
+ export const layerRelayRuntime = Layer.empty.pipe(
+   Layer.provideMerge(MobileRegistrations.layer),
+   Layer.provideMerge(AgentActivityPublisher.layer),
+-  Layer.provideMerge(EnvironmentConnector.layer),
+   Layer.provideMerge(
+     HostRequests.layer.pipe(
+       Layer.provideMerge(EnvironmentLinker.layer),
+@@ -109,7 +116,6 @@ export const layerRelayRuntime = Layer.empty.pipe(
+     ),
+   ),
+   Layer.provideMerge(ManagedEndpointProvider.layer),
+-  Layer.provideMerge(DpopProofs.layer),
+   Layer.provideMerge(ApnsDeliveries.layer),
+   Layer.provideMerge(
+     FcmDeliveries.layer.pipe(
+@@ -125,19 +131,11 @@ export const layerRelayRuntime = Layer.empty.pipe(
+   Layer.provideMerge(ApnsDeliveryQueue.layer),
+   Layer.provideMerge(Layer.mergeAll(AgentActivityRows.layer, Devices.layer)),
+   Layer.provideMerge(EnvironmentCredentials.layer),
+-  Layer.provideMerge(
+-    Layer.mergeAll(
+-      CloudflareApiPause.layer,
+-      EnvironmentLinks.layer,
+-      ManagedEndpointAllocations.layer,
+-      ManagedTunnelLimits.layer,
+-    ),
+-  ),
++  Layer.provideMerge(Layer.mergeAll(CloudflareApiPause.layer, ManagedTunnelLimits.layer)),
+   Layer.provideMerge(Layer.mergeAll(LiveActivities.layer, T3ChatAccounts.layer)),
+   Layer.provideMerge(DeliveryAttempts.layer),
+-  Layer.provideMerge(RelayTokens.layer.pipe(Layer.provideMerge(CloudMintSigner.layer))),
+   Layer.provideMerge(RelayDb.RelayTransactions.layer),
+-  Layer.provideMerge(layerWebcrypto),
++  Layer.provideMerge(layerRelayEnvironmentAccess),
+ );
+ 
+ export const layerRelayHttpApp = Layer.mergeAll(
 diff --git a/infra/relay/src/worker.ts b/infra/relay/src/worker.ts
-index 54bbf8a7..1946b546 100644
+index 54bbf8a..0240b2d 100644
 --- a/infra/relay/src/worker.ts
 +++ b/infra/relay/src/worker.ts
 @@ -1,3 +1,4 @@
@@ -574,7 +631,20 @@ index 54bbf8a7..1946b546 100644
        assets: {
          directory: "./relay-public",
          htmlHandling: "drop-trailing-slash" as const,
-@@ -358,8 +364,9 @@ export const layer = Api.make(
+@@ -139,9 +145,10 @@ export const layer = Api.make(
+       hyperdriveId,
+     });
+     const hyperdrive = yield* Cloudflare.Hyperdrive.Connect(relayHyperdrive);
+-    // Named statements collide behind Hyperdrive transaction pooling (Effect-TS/effect#8320); use unnamed statements.
++    // Pipeline concurrent queries on the event's Hyperdrive connection. Transactions
++    // still reserve a connection. Hyperdrive transaction pooling needs unnamed statements.
+     const db = yield* Drizzle.Postgres(hyperdrive.connectionString, {
+-      client: { prepare: false },
++      client: { prepare: false, multiplex: true },
+     });
+ 
+     const managedEndpointTunnelBinding = yield* ManagedTunnelBinding.ManagedTunnel();
+@@ -358,8 +365,9 @@ export const layer = Api.make(
        },
      );
  
@@ -586,7 +656,7 @@ index 54bbf8a7..1946b546 100644
      const services = Layer.mergeAll(
        layerHostRequestRateLimiter,
        layerAgentActivityPublishRateLimiter,
-@@ -368,7 +375,7 @@ export const layer = Api.make(
+@@ -368,9 +376,20 @@ export const layer = Api.make(
        Layer.provideMerge(accounts.bearer),
        Layer.provideMerge(accounts.dpop),
        Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
@@ -594,8 +664,21 @@ index 54bbf8a7..1946b546 100644
 +      Layer.provideMerge(sharedRuntime),
      );
      const shared = Layer.effectContext(yield* isolateValue(Layer.build(services)));
++    const environmentAccess = Layer.effectContext(
++      yield* isolateValue(
++        Layer.build(
++          RelayHttpApi.layerDpopClientAuth.pipe(
++            Layer.provideMerge(RelayRuntime.layerRelayEnvironmentAccess),
++            Layer.provideMerge(layerDb),
++            Layer.provideMerge(layerConfig),
++          ),
++        ),
++      ),
++    );
  
-@@ -412,7 +419,7 @@ export const layer = Api.make(
+     yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
+       apnsDeliveryQueue,
+@@ -412,7 +431,7 @@ export const layer = Api.make(
        ).pipe(
          Effect.withSpan("relay.cron.prune_expired_state"),
          Observability.withSchemaErrorSpanAttributes,
@@ -604,7 +687,37 @@ index 54bbf8a7..1946b546 100644
        ),
      );
  
-@@ -451,8 +458,7 @@ export const layer = Api.make(
+@@ -435,24 +454,26 @@ export const layer = Api.make(
+         isolateHandler,
+       );
+ 
+-    const groupRouter = <G extends HttpApiGroup.Constraint, R>(
+-      group: G,
+-      handlers: Layer.Layer<HttpApiGroup.ToService<"RelayApi", NoInfer<G>>, never, R>,
+-    ) =>
+-      router(
+-        HttpApiBuilder.layer(HttpApi.make("RelayApi").add(group)).pipe(
+-          Layer.provide(handlers),
+-          HttpRouter.provideRequest(shared),
+-          Layer.provide(shared),
+-        ),
+-      );
++    const groupRouterWith =
++      <Services>(groupServices: Layer.Layer<Services>) =>
++      <G extends HttpApiGroup.Constraint, R>(
++        group: G,
++        handlers: Layer.Layer<HttpApiGroup.ToService<"RelayApi", NoInfer<G>>, never, R>,
++      ) =>
++        router(
++          HttpApiBuilder.layer(HttpApi.make("RelayApi").add(group)).pipe(
++            Layer.provide(handlers),
++            HttpRouter.provideRequest(groupServices),
++            Layer.provide(groupServices),
++          ),
++        );
++    const groupRouter = groupRouterWith(shared);
+     const groups = RelayApi.groups;
+     const routes = {
        health: yield* router(healthRoutes.pipe(Layer.provide(Layer.succeed(RelayDb.RelayDb, db)))),
        metadata: yield* router(
          HttpApiBuilder.layer(HttpApi.make("RelayApi").add(groups.metadata)).pipe(
@@ -614,6 +727,18 @@ index 54bbf8a7..1946b546 100644
          ),
        ),
        mobileTelemetry: yield* router(
+@@ -469,7 +490,10 @@ export const layer = Api.make(
+       mobile: yield* groupRouter(groups.mobile, RelayHttpApi.layerMobileApi),
+       client: yield* groupRouter(groups.client, RelayHttpApi.layerClientApi),
+       token: yield* groupRouter(groups.token, RelayHttpApi.layerTokenApi),
+-      dpopClient: yield* groupRouter(groups.dpopClient, RelayHttpApi.layerDpopClientApi),
++      dpopClient: yield* groupRouterWith(environmentAccess)(
++        groups.dpopClient,
++        RelayHttpApi.layerDpopClientApi,
++      ),
+       server: yield* groupRouter(groups.server, RelayHttpApi.layerServerApi),
+       hostEnrollment: yield* groupRouter(
+         groups.hostEnrollment,
 diff --git a/packages/client-runtime/src/relay/discovery.test.ts b/packages/client-runtime/src/relay/discovery.test.ts
 index c77f27d5..eac4dd10 100644
 --- a/packages/client-runtime/src/relay/discovery.test.ts
