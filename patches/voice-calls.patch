@@ -508,7 +508,7 @@
      </SettingsPageContainer>
 --- /dev/null
 +++ b/apps/web/src/components/settings/LiveCallsSettingsSection.tsx
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,422 @@
 +import {
 +  AuthSettingsWriteScope,
 +  DEFAULT_SERVER_SETTINGS,
@@ -519,6 +519,8 @@
 +import { KeyRoundIcon, PhoneOffIcon } from "lucide-react";
 +import { useId, useState } from "react";
 +import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
++import * as Schema from "effect/Schema";
++import { useLocalStorage } from "../../hooks/useLocalStorage";
 +import { writeScopedSettings } from "./useScopedSettings";
 +import { serverEnvironment } from "../../state/server";
 +import { useEnvironmentsWithScope } from "../../state/session";
@@ -563,6 +565,8 @@
 +import { useSearchableSetting } from "./settingsSearch";
 +import { SpeechProviderIcon } from "./SpeechProviderIcon";
 +
++const liveCallsEnvironmentSchema = Schema.NullOr(Schema.String);
++
 +export function LiveCallsSettingsSection() {
 +  const { targets, scope } = useSettingsScope();
 +  // Discard open credential and model drafts when the destination set changes.
@@ -577,33 +581,38 @@
 +  const writable = useEnvironmentsWithScope(machines, AuthSettingsWriteScope);
 +  const update = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
 +  const [busy, setBusy] = useState(false);
-+  const [editing, setEditing] = useState<{ machine?: EnvironmentId } | null>(null);
++  const [editing, setEditing] = useState<{ machine: EnvironmentId } | null>(null);
++  const [preferredEnvironment, setPreferredEnvironment] = useLocalStorage(
++    "t3code:live-calls-environment:v1",
++    null,
++    liveCallsEnvironmentSchema,
++  );
 +  const disabled = busy || !targets.length || targets.some((t) => !writable.has(t.environmentId));
-+  const first = targets[0]?.settings.liveCalls ?? DEFAULT_SERVER_SETTINGS.liveCalls;
-+  const mixed = targets.some((t) => t.settings.liveCalls.enabled !== first.enabled);
-+  const modelMixed = targets.some((t) => t.settings.liveCalls.model !== first.model);
-+  const enabled = targets.some((t) => t.settings.liveCalls.enabled);
-+  const choices = targets.map((t) => callModelChoices(t.settings.liveCalls));
++  const selectedTarget =
++    targets.find((t) => t.environmentId === preferredEnvironment && t.settings.liveCalls.enabled) ??
++    targets.find((t) => t.settings.liveCalls.enabled);
++  const selectedMachine = machines.find((m) => m.environmentId === selectedTarget?.environmentId);
++  const selectedTargets = targets.filter((t) => t.environmentId === selectedMachine?.environmentId);
++  const first = selectedTarget?.settings.liveCalls ?? DEFAULT_SERVER_SETTINGS.liveCalls;
++  const modelMixed = selectedTargets.some((t) => t.settings.liveCalls.model !== first.model);
++  const choices = selectedTargets.map((t) => callModelChoices(t.settings.liveCalls));
 +  const models = [
 +    ...new Map(choices.flatMap((c) => c.models.map((m) => [m.id, m] as const))).values(),
 +  ];
 +  const selected = modelMixed ? { id: "", name: gt`Mixed` } : callModelChoices(first).selected;
 +  const manage = gt`Manage Live Calls connection`;
 +  const labels = machines.map((m) => m.label).join(", ");
-+  const destinations = targets.filter(
-+    (t) => !editing?.machine || t.environmentId === editing.machine,
-+  );
++  const destinations = targets.filter((t) => t.environmentId === editing?.machine);
 +  const example = destinations[0]?.settings.liveCalls;
 +  const sameEndpoint = destinations.every((t) => t.settings.liveCalls.baseUrl === example?.baseUrl);
 +  const persist = async (
 +    change: LiveChange,
-+    destination?: { machine?: EnvironmentId },
++    destination: { machine: EnvironmentId },
 +    key?: string,
++    verifyConnection = false,
 +  ) => {
 +    if (disabled) return false;
-+    const selectedMachines = machines.filter(
-+      (m) => !destination?.machine || destination.machine === m.environmentId,
-+    );
++    const selectedMachines = machines.filter((m) => destination.machine === m.environmentId);
 +    setBusy(true);
 +    try {
 +      const result = await writeScopedSettings(
@@ -616,7 +625,7 @@
 +          });
 +          if (
 +            response._tag === "Success" &&
-+            destination &&
++            verifyConnection &&
 +            targets.some((t) => {
 +              if (t.environmentId !== environmentId) return false;
 +              const calls = resolveProjectSettings(response.value, t.projectId).settings.liveCalls;
@@ -651,20 +660,20 @@
 +        serverScoped
 +        settingKeys={["liveCalls"]}
 +        title={gt`Live Calls with`}
-+        description={
-+          machines.length > 1
-+            ? gt`Changes apply to the connected environments in this scope. Choose a specific machine to configure only its connection.`
-+            : gt`Choose a cloud provider for calls in your threads.`
-+        }
++        description={gt`Choose a cloud provider for calls in your threads.`}
 +        control={
 +          <div className="flex w-full min-w-0 items-center gap-1.5 @min-[32rem]/settings-row:w-auto">
 +            <Select
 +              disabled={disabled}
-+              value={mixed ? "mixed" : enabled ? "all" : "off"}
++              value={selectedMachine ? "cloud:" + selectedMachine.environmentId : "off"}
 +              onValueChange={(value) => {
-+                if (value === "off") void persist(() => ({ enabled: false }));
-+                else if (value === "all") setEditing({});
-+                else {
++                if (value === "off" && selectedMachine) {
++                  void persist(() => ({ enabled: false }), {
++                    machine: selectedMachine.environmentId,
++                  }).then((saved) => {
++                    if (saved) setPreferredEnvironment(null);
++                  });
++                } else {
 +                  const machine = machines.find((m) => "cloud:" + m.environmentId === value);
 +                  if (machine) setEditing({ machine: machine.environmentId });
 +                }
@@ -677,17 +686,13 @@
 +              >
 +                <SelectValue>
 +                  <span className="flex min-w-0 items-center gap-2">
-+                    {mixed ? (
-+                      gt`Mixed`
-+                    ) : enabled ? (
++                    {selectedMachine ? (
 +                      <>
 +                        <SpeechProviderIcon provider="openai" />
 +                        <span className="truncate">
 +                          OpenAI{" "}
 +                          <span className="text-muted-foreground">
-+                            {machines.length > 1
-+                              ? gt`via all selected environments`
-+                              : gt`via ${{ label: labels }}`}
++                            {gt`via ${{ label: selectedMachine.label }}`}
 +                          </span>
 +                        </span>
 +                      </>
@@ -700,23 +705,10 @@
 +                  </span>
 +                </SelectValue>
 +              </SelectTrigger>
-+              <SelectPopup>
++              <SelectPopup align="end" alignItemWithTrigger={false}>
 +                <SelectItem value="off">
 +                  <T>Off</T>
 +                </SelectItem>
-+                {machines.length > 1 && (
-+                  <SelectGroup>
-+                    <SelectGroupLabel>
-+                      <T>All selected environments</T>
-+                    </SelectGroupLabel>
-+                    <SelectItem value="all">
-+                      <span className="flex items-center gap-2">
-+                        <SpeechProviderIcon provider="openai" />
-+                        OpenAI
-+                      </span>
-+                    </SelectItem>
-+                  </SelectGroup>
-+                )}
 +                {machines.map((machine) => (
 +                  <SelectGroup key={machine.environmentId}>
 +                    <SelectGroupLabel>
@@ -725,7 +717,7 @@
 +                      </T>
 +                    </SelectGroupLabel>
 +                    <SelectItem
-+                      value={machines.length === 1 ? "all" : "cloud:" + machine.environmentId}
++                      value={"cloud:" + machine.environmentId}
 +                      aria-label={gt`OpenAI via ${{ label: machine.label }}`}
 +                    >
 +                      <span className="flex items-center gap-2">
@@ -737,7 +729,7 @@
 +                ))}
 +              </SelectPopup>
 +            </Select>
-+            {enabled && (
++            {selectedMachine && (
 +              <SharedTooltipTrigger
 +                label={manage}
 +                render={
@@ -747,7 +739,9 @@
 +                    variant="ghost"
 +                    disabled={disabled}
 +                    aria-label={manage}
-+                    onClick={() => setEditing({})}
++                    onClick={() => {
++                      if (selectedMachine) setEditing({ machine: selectedMachine.environmentId });
++                    }}
 +                  >
 +                    <KeyRoundIcon aria-hidden className="size-4" />
 +                  </Button>
@@ -777,14 +771,17 @@
 +                () => (apiKey ? { enabled: true, baseUrl } : { enabled: true }),
 +                editing,
 +                apiKey,
++                true,
 +              )
-+            )
++            ) {
++              setPreferredEnvironment(editing.machine);
 +              setEditing(null);
++            }
 +          }}
 +          close={() => setEditing(null)}
 +        />
 +      )}
-+      {enabled && (
++      {selectedMachine && (
 +        <>
 +          <VoiceModelSummary selected={selected} title={gt`Model`} />
 +          <AdvancedSettings targetIds={["voice-live-models"]} keepsState>
@@ -798,11 +795,19 @@
 +              models={models}
 +              selected={selected}
 +              fixedCount={callModels.length}
-+              select={(model) => void persist(() => ({ model }))}
-+              save={(model, previousId) =>
-+                persist((current) => callModelChoices(current).change(previousId, model))
++              select={(model) =>
++                void persist(() => ({ model }), { machine: selectedMachine.environmentId })
 +              }
-+              remove={(id) => void persist((current) => callModelChoices(current).change(id))}
++              save={(model, previousId) =>
++                persist((current) => callModelChoices(current).change(previousId, model), {
++                  machine: selectedMachine.environmentId,
++                })
++              }
++              remove={(id) =>
++                void persist((current) => callModelChoices(current).change(id), {
++                  machine: selectedMachine.environmentId,
++                })
++              }
 +            />
 +          </AdvancedSettings>
 +        </>
