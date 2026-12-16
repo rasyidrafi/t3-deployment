@@ -1,6 +1,6 @@
 # Thread Live — desain backend T3 Code
 
-Status rancangan implementasi. Baseline T3 `64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff`, RawRoute `3acdcccce3a1c2a839d7b3f399ee0316423b8a86`, [Codex Rust](https://github.com/openai/codex/tree/f3fbc8be3a185f7264fe6c065c402125c8f0beed/codex-rs). Temuan berasal dari source dan fixture. Pengujian media dan perilaku model masih diperlukan. Nama komponen `ThreadLive*` dan tabel `thread_live_*` di bawah adalah usulan.
+Dokumen ini merekam rancangan awal pada baseline T3 `64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff`. Transport saat ini juga mendukung data channel Realtime dan relay lintas environment melalui browser; lihat [README](../README.md#thread-live) dan source untuk perilaku terbaru. Bagian lain di bawah adalah konteks historis rancangan.
 
 ## 1. Kontrak produk
 
@@ -124,8 +124,8 @@ Riwayat kerja yang sudah dikirim ke provider mungkin ikut terbawa melalui native
 
 Setiap environment menyimpan `liveCalls` melalui `server.updateSettings`. Nilai awal adalah `enabled: false`, `model: "gpt-realtime-2"`, `baseUrl: "https://api.openai.com/v1"`, dan `apiKey` kosong. Daftar `customModels` menyimpan ID dan nama tampilan opsional per environment. Hanya ID model terpilih yang dikirim ke provider. Pengaturan ini terpisah dari `cloudSpeechCredentials`. Key literal disimpan di penyimpanan rahasia dan disamarkan dalam respons. Perubahan tujuan membatalkan penggunaan key lama. Referensi secret memerlukan scope pengelolaan provider.
 
-1. Browser mengirim offer WebRTC audio tanpa data channel melalui RPC T3. Server mengirim multipart `sdp` dan `session` ke `POST /v1/realtime/calls` dengan Bearer key. Batas offer 256.000 byte, session 32.000 byte.
-2. Server membaca SDP answer dan call ID dari header `Location` respons 201. Buka WebSocket `/v1/realtime?call_id=…` sekali pada origin yang dikonfigurasi dengan key yang sama. RawRoute memerlukan replica yang sama untuk create, claim dan hangup.
+1. Browser mengirim offer WebRTC melalui RPC T3. Standard Realtime memakai data channel `oai-events`; Codex Live memakai sideband WebSocket. Server environment suara mengirim multipart `sdp` dan `session` ke `POST /v1/realtime/calls` dengan Bearer key.
+2. Server membaca SDP answer dan call ID dari header `Location` respons 201. Untuk sideband, buka WebSocket `/v1/realtime?call_id=…` pada origin yang dikonfigurasi dengan key yang sama. Jika environment suara berbeda dari thread, browser meneruskan event antara kedua server.
 3. T3 mengirim riwayat terbatas sebagai data JSON dalam pesan user `conversation.item.create`, tanpa meminta respons. Setelah peer siap dan RPC connected diterima, proses event yang sudah masuk.
 4. Tutup sideband dan gunakan `POST /v1/realtime/calls/{id}/hangup` untuk menghentikan panggilan provider.
 
