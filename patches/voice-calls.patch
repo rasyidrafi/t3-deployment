@@ -3371,7 +3371,7 @@
 +}
 --- /dev/null
 +++ b/apps/web/src/threadLive/rpc.ts
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,154 @@
 +import { useAtomValue } from "@effect/atom-react";
 +import {
 +  EnvironmentRegistry,
@@ -3381,6 +3381,7 @@
 +  requestGuarded as request,
 +  runStreamGuarded as runStream,
 +} from "@t3tools/client-runtime/rpc";
++import { withRpcPermissions } from "@t3tools/client-runtime/state/runtime";
 +import {
 +  AuthOrchestrationReadScope,
 +  AuthOrchestrationOperateScope,
@@ -3432,6 +3433,8 @@
 +  const tag = typeof cause === "object" && cause !== null && "_tag" in cause ? cause._tag : null;
 +  if (tag === "CallBusy")
 +    return new Error(m(msg("Another call is in progress. End it before starting a new call.")));
++  if (tag === "EnvironmentAuthorizationError")
++    return new Error(m(msg("You don’t have permission for Live Calls on this environment.")));
 +  const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : null;
 +  if (code === "unavailable")
 +    return new Error(m(msg("Check the Live Calls connection in Voice & Calls settings.")));
@@ -3452,7 +3455,12 @@
 +  ) => {
 +    const result = await Effect.runPromiseExit(
 +      AtomRegistry.getResult(appAtomRegistry, connectionAtomRuntime).pipe(
-+        Effect.flatMap((context) => Effect.provide(task, context)),
++        Effect.flatMap((context) =>
++          task.pipe(
++            withRpcPermissions(connectionAtomRuntime, appAtomRegistry),
++            Effect.provide(context),
++          ),
++        ),
 +      ),
 +      signal ? { signal } : undefined,
 +    );
@@ -3518,3 +3526,110 @@
 +  }
 +  return state.rpc;
 +}
+--- a/packages/client-runtime/src/state/runtime.ts
++++ b/packages/client-runtime/src/state/runtime.ts
+@@ -1116,6 +1116,20 @@
+   });
+ }
+ 
++/** Install the same permission checks for commands and session-bound streams. */
++export function withRpcPermissions<R, ER>(
++  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, ER>,
++  registry: AtomRegistry.AtomRegistry,
++) {
++  return <A, E, Services>(effect: Effect.Effect<A, E, Services>) =>
++    effect.pipe(
++      Effect.provideService(RpcPermissionGuard, {
++        authorize: (id, method, payload) =>
++          createCommandPermissions(runtime, method).authorize(registry, id, payload),
++      }),
++    );
++}
++
+ export function createEnvironmentRpcCommand<
+   R,
+   ER,
+@@ -1188,10 +1202,7 @@
+             options.execute?.(input, registry, environmentId) ?? requestGuarded(options.tag, input)
+           );
+         }),
+-        Effect.provideService(RpcPermissionGuard, {
+-          authorize: (id, method, payload) =>
+-            createCommandPermissions(runtime, method).authorize(registry, id, payload),
+-        }),
++        withRpcPermissions(runtime, registry),
+         Effect.tap(
+           (result) => options.onSuccess?.(target, registry, result, started) ?? Effect.void,
+         ),
+--- a/packages/client-runtime/src/state/commandPermissions.test.ts
++++ b/packages/client-runtime/src/state/commandPermissions.test.ts
+@@ -31,6 +31,7 @@
+ import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
+ import { EnvironmentRegistry } from "../connection/registry.ts";
+ import { createCommandPermissions } from "./commandPermissions.ts";
++import { withRpcPermissions } from "./runtime.ts";
+ import { AVAILABLE_CONNECTION_STATE, BearerConnectionTarget } from "../connection/model.ts";
+ import { createPeerLinkEnvironmentAtoms } from "./peerLinks.ts";
+ 
+@@ -65,6 +66,61 @@
+   yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+   return registry;
+ });
++
++it.effect("authorizes live call requests and streams against the current environment session", () =>
++  Effect.gen(function* () {
++    const registry = yield* setup;
++    let requests = 0;
++    let streams = 0;
++    const client = {
++      [WS_METHODS.threadLiveStart]: () => Effect.sync(() => ++requests),
++      [WS_METHODS.threadLiveSubscribe]: () =>
++        Stream.sync(() => {
++          streams++;
++          return { _tag: "caption", caption: { role: "assistant", text: "hello" } };
++        }),
++    };
++    const supervisor = {
++      target: new BearerConnectionTarget({
++        environmentId: env,
++        label: "Test",
++        connectionId: "test",
++      }),
++      session: yield* SubscriptionRef.make(Option.some({ client } as unknown as RpcSession)),
++    } as EnvironmentSupervisor["Service"];
++    const threadId = ThreadId.make("thread");
++    const start = requestGuarded(WS_METHODS.threadLiveStart, {
++      threadId,
++      requestId: "request",
++      offerSdp: "offer",
++    }).pipe(Effect.provideService(EnvironmentSupervisor, supervisor));
++    const subscribe = runStreamGuarded(WS_METHODS.threadLiveSubscribe, {
++      threadId,
++      voiceSessionId: "call",
++    }).pipe(Stream.runCollect, Effect.provideService(EnvironmentSupervisor, supervisor));
++    const secured = withRpcPermissions(runtime, registry);
++
++    registry.set(sessions(env), AsyncResult.success(grant(true)));
++    expect((yield* start.pipe(Effect.flip))._tag).toBe("EnvironmentAuthorizationError");
++    expect((yield* start.pipe(secured, Effect.flip))._tag).toBe("EnvironmentAuthorizationError");
++    expect((yield* subscribe.pipe(secured, Effect.flip))._tag).toBe(
++      "EnvironmentAuthorizationError",
++    );
++    expect([requests, streams]).toEqual([0, 0]);
++
++    registry.set(
++      sessions(env),
++      AsyncResult.success({
++        ...grant(false),
++        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
++        permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
++      }),
++    );
++    yield* start.pipe(secured);
++    expect(Array.from(yield* subscribe.pipe(secured))).toHaveLength(1);
++    expect([requests, streams]).toEqual([1, 1]);
++  }),
++);
+ 
+ describe("command permissions", () => {
+   it.effect("requires the destination read grant to refresh providers", () =>
