@@ -1417,7 +1417,7 @@ new file mode 100644
 index 0000000..5fcba32
 --- /dev/null
 +++ b/infra/relay/src/http/fastLane.ts
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,175 @@
 +import type { relayPublicMetadata } from "./Api.ts";
 +
 +export const RELAY_CORS_OPTIONS = {
@@ -1510,7 +1510,9 @@ index 0000000..5fcba32
 +    ((request.method === "GET" || request.method === "HEAD") &&
 +      localReadPaths.has(pathname)) ||
 +    (request.method === "POST" &&
-+      (pathname === "/v1/client/dpop-token" || localEnvironmentOperation.test(pathname)))
++      (pathname === "/v1/client/dpop-token" ||
++        pathname === "/v1/client/voice/transcribe" ||
++        localEnvironmentOperation.test(pathname)))
 +  );
 +}
 +

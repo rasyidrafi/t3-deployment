@@ -1,0 +1,425 @@
+diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
+index 2a6e969428..33aae8b0a8 100644
+--- a/apps/web/src/components/settings/VoiceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
+@@ -1483,7 +1483,9 @@ export function VoiceSettingsPanel() {
+   const cloudChoices = cloudGroups.flatMap((group) => group.choices);
+   const destinationValue = destination.device
+     ? DEVICE
+-    : destination.cloudProvider
++    : destination.relay
++      ? "relay"
++      : destination.cloudProvider
+       ? JSON.stringify(["cloud", destination.environmentId, destination.cloudProvider])
+       : destination.environmentId
+         ? JSON.stringify(["environment", destination.environmentId])
+@@ -1571,6 +1573,7 @@ export function VoiceSettingsPanel() {
+                   setPendingCloud(null);
+                   const chosen = environmentChoices.find((choice) => choice.value === value);
+                   if (value === OFF) chooseAudioDestination(null);
++                  else if (value === "relay") chooseAudioDestination({ kind: "relay" });
+                   else if (value === DEVICE) chooseAudioDestination({ kind: "device" });
+                   else if (chosen)
+                     chooseAudioDestination({
+@@ -1588,6 +1591,8 @@ export function VoiceSettingsPanel() {
+                     <span className="flex min-w-0 items-center gap-2">
+                       {destination.device ? (
+                         <LaptopIcon aria-hidden className="size-4" />
++                      ) : destination.relay ? (
++                        <CloudSpeechLogo provider="openai" />
+                       ) : destination.cloudProvider ? (
+                         <CloudSpeechLogo provider={destination.cloudProvider} />
+                       ) : destination.environmentId ||
+@@ -1599,6 +1604,8 @@ export function VoiceSettingsPanel() {
+                       <span className="truncate">
+                         {destination.device ? (
+                           appleSpeechLabel
++                        ) : destination.relay ? (
++                          <T>T3 Connect</T>
+                         ) : destination.cloudProvider ? (
+                           <T>
+                             <Var>{CLOUD_SPEECH_LABELS[destination.cloudProvider]}</Var>
+@@ -1641,6 +1648,17 @@ export function VoiceSettingsPanel() {
+                       </SelectItem>
+                     </SelectGroup>
+                   )}
++                  <SelectGroup>
++                    <SelectGroupLabel>
++                      <T>T3 Connect</T>
++                    </SelectGroupLabel>
++                    <SelectItem value="relay">
++                      <span className="flex items-center gap-2">
++                        <CloudSpeechLogo provider="openai" />
++                        <T>OpenAI via T3 Connect</T>
++                      </span>
++                    </SelectItem>
++                  </SelectGroup>
+                   {environmentChoices.length > 0 && (
+                     <SelectGroup>
+                       <SelectGroupLabel>
+diff --git a/apps/web/src/speech/browserVoiceInput.ts b/apps/web/src/speech/browserVoiceInput.ts
+index 54ab315014..fcdff5384e 100644
+--- a/apps/web/src/speech/browserVoiceInput.ts
++++ b/apps/web/src/speech/browserVoiceInput.ts
+@@ -2,6 +2,7 @@ import {
+   cloudSpeechLanguages,
+   effectiveSpeechLanguage,
+   encodeSpeechPcm16,
++  encodeSpeechPcmRequest,
+ } from "@t3tools/shared/speech";
+ import {
+   requireCloudSpeechKey,
+@@ -22,6 +23,7 @@ import type {
+   EnvironmentSpeechStatus,
+ } from "@t3tools/contracts";
+ import type { CloudSpeechModelId, CloudSpeechProvider } from "@t3tools/contracts";
++import * as Effect from "effect/Effect";
+ import * as Schema from "effect/Schema";
+ 
+ import { readAppleSpeechLocales, resolveAppleSpeechLocale } from "./appleSpeech";
+@@ -32,9 +34,42 @@ import { messageFromError, translatableMessage } from "@t3tools/client-runtime/e
+ 
+ const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
+ 
++async function transcribeRelay(
++  pcm: { readonly s16le: Uint8Array },
++  options: SpeechTranscriptionOptions,
++  canSend: () => boolean,
++  signal: AbortSignal,
++): Promise<{ readonly text: string }> {
++  if (!canSend()) throw signal.reason;
++  const [{ managedRelaySessionAtom }, { resolveCloudPublicConfig }, { appAtomRegistry }] =
++    await Promise.all([
++      import("@t3tools/client-runtime/relay"),
++      import("../cloud/publicConfig"),
++      import("../rpc/atomRegistry"),
++    ]);
++  const relayUrl = resolveCloudPublicConfig().relayUrl;
++  const session = appAtomRegistry.get(managedRelaySessionAtom);
++  const token = session
++    ? await Effect.runPromise(Effect.result(session.readClerkToken())).then((r) =>
++        r._tag === "Success" ? r.success : null,
++      )
++    : null;
++  if (!relayUrl || !token) throw new Error("T3 Connect is not signed in.");
++  const response = await fetch(`${relayUrl}/v1/client/voice/transcribe`, {
++    method: "POST",
++    headers: { authorization: `Bearer ${token}` },
++    body: encodeSpeechPcmRequest(pcm, options),
++    signal,
++    redirect: "error",
++  });
++  if (!response.ok) throw new Error(`Relay transcription failed (${response.status}).`);
++  return (await response.json()) as { readonly text: string };
++}
++
+ export function createBrowserVoiceInputPlatform(input: {
+-  readonly prepared: PreparedConnection;
++  readonly prepared: PreparedConnection | null;
+   readonly cloudProvider?: CloudSpeechProvider | undefined;
++  readonly relayTranscribe?: boolean | undefined;
+   /** The exact OpenRouter model the grant names; required with that provider. */
+   readonly cloudModel?: CloudSpeechModelId | undefined;
+   readonly hasAudioConsent: () => boolean;
+@@ -60,27 +95,35 @@ export function createBrowserVoiceInputPlatform(input: {
+         const response = await fetch(uri, { signal: transcriptionSignal });
+         const recording = await response.arrayBuffer();
+         // PCM16 halves the upload; older environments only take the recorder's Float32.
+-        const pcm = input.prepared.descriptor?.capabilities.voicePcm16
+-          ? { s16le: encodeSpeechPcm16(new Float32Array(recording)) }
+-          : new Uint8Array(recording);
+-        const result = await runEnvironmentSpeech(
+-          input.cloudProvider
+-            ? transcribeCloudPcm(
+-                input.prepared,
+-                input.cloudProvider,
+-                pcm,
+-                recordingOptions,
+-                input.hasAudioConsent,
+-                input.cloudModel,
+-              )
+-            : transcribeEnvironmentPcm(
+-                input.prepared,
+-                pcm,
+-                recordingOptions,
+-                input.hasAudioConsent,
+-              ),
+-          { signal: transcriptionSignal },
+-        );
++        const pcm =
++          input.relayTranscribe || input.prepared?.descriptor?.capabilities.voicePcm16
++            ? { s16le: encodeSpeechPcm16(new Float32Array(recording)) }
++            : new Uint8Array(recording);
++        const result = input.relayTranscribe
++          ? await transcribeRelay(
++              "s16le" in pcm ? pcm : { s16le: encodeSpeechPcm16(new Float32Array(recording)) },
++              recordingOptions,
++              input.hasAudioConsent,
++              transcriptionSignal,
++            )
++          : await runEnvironmentSpeech(
++              input.cloudProvider
++                ? transcribeCloudPcm(
++                    input.prepared!,
++                    input.cloudProvider,
++                    pcm,
++                    recordingOptions,
++                    input.hasAudioConsent,
++                    input.cloudModel,
++                  )
++                : transcribeEnvironmentPcm(
++                    input.prepared!,
++                    pcm,
++                    recordingOptions,
++                    input.hasAudioConsent,
++                  ),
++              { signal: transcriptionSignal },
++            );
+         throwIfVoiceTranscriptionAborted(transcriptionSignal);
+         return result.text;
+       } catch (cause) {
+@@ -95,23 +138,29 @@ export function createBrowserVoiceInputPlatform(input: {
+         });
+       }
+     };
++    if (input.relayTranscribe) {
++      return {
++        locale: effectiveSpeechLanguage(cloudSpeechLanguages, recordingOptions.speechLanguage),
++        transcribe: transcribeRecording,
++      };
++    }
+     if (input.cloudProvider) {
+       if (input.cloudProvider === "openrouter" && !input.cloudModel)
+         throw new VoiceTranscriptionError({
+           code: "unavailable",
+           ...translatableMessage(msg("Choose an OpenRouter model in Settings → Voice.")),
+         });
+-      await runEnvironmentSpeech(
+-        requireCloudSpeechKey(input.prepared, input.cloudProvider),
+-        options,
+-      );
++      await runEnvironmentSpeech(requireCloudSpeechKey(input.prepared!, input.cloudProvider), options);
+       throwIfVoiceTranscriptionAborted(options.signal);
+       return {
+         locale: effectiveSpeechLanguage(cloudSpeechLanguages, recordingOptions.speechLanguage),
+         transcribe: transcribeRecording,
+       };
+     }
+-    const status = await runEnvironmentSpeech(getEnvironmentSpeechStatus(input.prepared), options);
++    const status = await runEnvironmentSpeech(
++      getEnvironmentSpeechStatus(input.prepared!),
++      options,
++    );
+     throwIfVoiceTranscriptionAborted(options.signal);
+     onStatus?.(status);
+     throwIfVoiceTranscriptionAborted(options.signal);
+@@ -141,7 +190,10 @@ export function createBrowserVoiceInputPlatform(input: {
+     ) {
+       return batch;
+     }
+-    const url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.prepared), options);
++    const url = await runEnvironmentSpeech(
++      getEnvironmentSpeechStreamUrl(input.prepared!),
++      options,
++    );
+     if (!canStream()) return batch;
+     return {
+       locale: nativeStreaming ? language : batchLocale,
+diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx b/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
+index 26f5bc685a..108848fb9e 100644
+--- a/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
++++ b/apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
+@@ -184,7 +184,7 @@ vi.mock("./browserVoiceInput", () => ({
+     input: Omit<Parameters<typeof createBrowserVoiceInputPlatform>[0], "prepared">,
+   ) => mockPlatform("apple-speech", input),
+   createBrowserVoiceInputPlatform: (input: Parameters<typeof createBrowserVoiceInputPlatform>[0]) =>
+-    mockPlatform(input.prepared.environmentId, input),
++    mockPlatform(input.prepared?.environmentId ?? "relay", input),
+ }));
+ 
+ function mockPlatform(
+diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.ts b/apps/web/src/speech/useEnvironmentSpeechInput.ts
+index 30a58c3d75..c89eff911e 100644
+--- a/apps/web/src/speech/useEnvironmentSpeechInput.ts
++++ b/apps/web/src/speech/useEnvironmentSpeechInput.ts
+@@ -154,8 +154,9 @@ export function useVoiceTranscriptionDestination() {
+   const grant = choice === "off" ? null : choice;
+   const appleSpeechAvailable = useAppleSpeechLocales().length > 0;
+   const device = hydrated && grant?.destination.kind === "device";
++  const relay = hydrated && grant?.destination.kind === "relay";
+   const environmentId =
+-    hydrated && grant && grant.destination.kind !== "device"
++    hydrated && grant && grant.destination.kind !== "device" && grant.destination.kind !== "relay"
+       ? grant.destination.environmentId
+       : null;
+   const environment = useEnvironment(environmentId);
+@@ -183,12 +184,15 @@ export function useVoiceTranscriptionDestination() {
+     ...(clientHost ? { clientHost: true } : {}),
+     environmentId,
+     ...(device ? { device: true, onDevice: appleSpeechAvailable } : {}),
++    ...(relay ? { relay: true } : {}),
+     ...(provider ? { cloudProvider: provider } : {}),
+     ...(model ? { cloudModel: model } : {}),
+     grantId: grant?.id ?? null,
+-    label: device
+-      ? APPLE_SPEECH_LABEL
+-      : provider && environment
++    label: relay
++      ? "T3 Connect"
++      : device
++        ? APPLE_SPEECH_LABEL
++        : provider && environment
+         ? gt`${{ provider: CLOUD_SPEECH_LABELS[provider] }} via ${{ environment: environment.label }}`
+         : (environment?.label ?? null),
+     prepared: supported && canDictate ? connection : null,
+@@ -207,6 +211,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+   const onDevice = destination.onDevice === true;
+   const grantId = destination.grantId;
+   const cloudProvider = destination.cloudProvider;
++  const relayTranscribe = destination.relay;
+   const cloudModel = destination.cloudModel;
+   const draftCapabilities = useEnvironment(input.environmentId)?.serverConfig?.environment
+     .capabilities;
+@@ -245,9 +250,10 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+   const { session, destinationSession } = useRetainedVoiceInputSession({
+     prepared,
+     grantId,
+-    onDevice,
++    onDevice: onDevice || relayTranscribe === true,
+     cloudProvider,
+     cloudModel,
++    relayTranscribe,
+   });
+   const snapshot = useVoiceInputSessionSnapshot(session);
+   const owns = snapshot.target?.ownerKey === input.ownerKey;
+@@ -626,7 +632,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+     }
+     const request = ++startRequestRef.current;
+     const owner = latestRef.current.input.ownerKey;
+-    if (onDevice || cloudProvider) {
++    if (onDevice || cloudProvider || relayTranscribe) {
+       await destinationSession.start(createTarget());
+       return;
+     }
+@@ -710,6 +716,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+       ? Boolean(destination.localDefaultEnvironmentId) ||
+         (Boolean(destination.offerFirstRunSetup) && input.offerSetup !== false)
+       : onDevice ||
++        relayTranscribe ||
+         (prepared !== null &&
+           (cloudProvider !== undefined ||
+             (status?.prepared === prepared && status.value?.supported !== false)));
+diff --git a/apps/web/src/speech/voiceInputSession.ts b/apps/web/src/speech/voiceInputSession.ts
+index a7cb8924cc..1d9f996eb1 100644
+--- a/apps/web/src/speech/voiceInputSession.ts
++++ b/apps/web/src/speech/voiceInputSession.ts
+@@ -101,6 +101,7 @@ type SessionKey = {
+   readonly grantId: string | null;
+   readonly cloudProvider: CloudSpeechProvider | undefined;
+   readonly cloudModel: CloudSpeechModelId | undefined;
++  readonly relayTranscribe?: boolean | undefined;
+ };
+ 
+ const SILENT_ACTIVITY: VoiceInputSessionActivity = { level: 0, levels: 0, preview: null };
+@@ -210,12 +211,14 @@ export class VoiceInputSession {
+         if (!this.disposed) void this.controller.interruptRecording(failure);
+       },
+     };
+-    const platform = key.prepared
+-      ? createBrowserVoiceInputPlatform({
+-          ...platformInput,
+-          prepared: key.prepared,
+-          cloudProvider: key.cloudProvider,
+-          cloudModel: key.cloudModel,
++    const platform =
++      key.prepared || key.relayTranscribe
++        ? createBrowserVoiceInputPlatform({
++            ...platformInput,
++            prepared: key.prepared,
++            cloudProvider: key.cloudProvider,
++            cloudModel: key.cloudModel,
++            relayTranscribe: key.relayTranscribe,
+           onText: (preview) => {
+             if (!this.disposed) this.publishActivity({ ...this.activity, preview });
+           },
+@@ -480,7 +483,8 @@ function sameKey(session: VoiceInputSession, key: SessionKey): boolean {
+     session.key.prepared === key.prepared &&
+     session.key.grantId === key.grantId &&
+     session.key.cloudProvider === key.cloudProvider &&
+-    session.key.cloudModel === key.cloudModel
++    session.key.cloudModel === key.cloudModel &&
++    session.key.relayTranscribe === key.relayTranscribe
+   );
+ }
+ 
+@@ -529,22 +533,23 @@ export function useRetainedVoiceInputSession(input: {
+   readonly onDevice?: boolean | undefined;
+   readonly cloudProvider?: CloudSpeechProvider | undefined;
+   readonly cloudModel?: CloudSpeechModelId | undefined;
++  readonly relayTranscribe?: boolean | undefined;
+ }) {
+   const [rawAudio] = useRawAudioChoice();
+   const recording = useSyncExternalStore(subscribeRegistry, activeRecording);
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retain raw capture independently of changes to the transcription destination
+   useEffect(() => (recording ? retainVoiceInputSession(recording.key) : undefined), [recording]);
+-  const { cloudProvider, cloudModel } = input;
++  const { cloudProvider, cloudModel, relayTranscribe } = input;
+   const prepared = input.onDevice ? null : input.prepared;
+   const grantId = input.onDevice || prepared ? input.grantId : null;
+   const ready = grantId !== null || rawAudio === true;
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retains the shared recording session for this destination while mounted
+   useEffect(() => {
+     if (!ready || typeof navigator === "undefined") return;
+-    return retainVoiceInputSession({ prepared, grantId, cloudProvider, cloudModel });
+-  }, [ready, prepared, grantId, cloudProvider, cloudModel]);
++    return retainVoiceInputSession({ prepared, grantId, cloudProvider, cloudModel, relayTranscribe });
++  }, [ready, prepared, grantId, cloudProvider, cloudModel, relayTranscribe]);
+   const destinationSession = useSyncExternalStore(subscribeRegistry, () =>
+-    ready ? findSession({ prepared, grantId, cloudProvider, cloudModel }) : null,
++    ready ? findSession({ prepared, grantId, cloudProvider, cloudModel, relayTranscribe }) : null,
+   );
+   return { session: recording ?? destinationSession, destinationSession };
+ }
+diff --git a/infra/relay/src/http/Api.ts b/infra/relay/src/http/Api.ts
+index 93e6f7f8ce..9b585caea6 100644
+--- a/infra/relay/src/http/Api.ts
++++ b/infra/relay/src/http/Api.ts
+@@ -1258,6 +1258,9 @@ export const layerClientApi = HttpApiBuilder.group(
+             .pipe(Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")));
+           return { ok: true };
+         }, mapRelayCommonApiErrors("not_authorized")),
++      )
++      .handleRaw("transcribeSpeech", () =>
++        Effect.succeed(HttpServerResponse.empty({ status: 503 })),
+       );
+   }),
+ );
+diff --git a/packages/contracts/src/relay.ts b/packages/contracts/src/relay.ts
+index 5e7497f1ab..75a30a70bf 100644
+--- a/packages/contracts/src/relay.ts
++++ b/packages/contracts/src/relay.ts
+@@ -1229,6 +1229,12 @@ const RelayClientGroup = HttpApiGroup.make("client")
+       success: RelayOkResponse,
+       error: RelayAuthAndInternalErrors,
+     }).annotate(OpenApi.Summary, "Unlink the T3 Chat account"),
++    HttpApiEndpoint.post("transcribeSpeech", "/v1/client/voice/transcribe", {
++      headers: RelayBearerRequestHeaders,
++      payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
++      success: Schema.Struct({ text: Schema.String }),
++      error: RelayAuthAndInternalErrors,
++    }).annotate(OpenApi.Summary, "Transcribe dictation through the relay"),
+   )
+   .annotate(OpenApi.Description, "Cloud-user environment links and registered devices.")
+   .middleware(RelayClientAuth);
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 99baf04dbd..30f2fd6121 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -417,6 +417,7 @@ export type VoiceMicrophoneEntry = typeof VoiceMicrophoneEntry.Type;
+  * the provider; an OpenRouter grant also names the exact model, since OpenRouter has no default.
+  */
+ export const VoiceTranscriptionDestination = Schema.Union([
++  Schema.Struct({ kind: Schema.Literal("relay") }),
+   Schema.Struct({ kind: Schema.Literal("environment"), environmentId: EnvironmentId }),
+   Schema.Struct({
+     kind: Schema.Literal("cloud"),

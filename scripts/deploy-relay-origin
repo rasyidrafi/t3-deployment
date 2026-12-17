@@ -55,6 +55,9 @@ settings.RELAY_CLERK_ACCOUNT_IDS = relay.RELAY_CLERK_ACCOUNT_IDS ?? "";
 settings.RELAY_UNLIMITED_TUNNELS = relay.RELAY_UNLIMITED_TUNNELS ?? "";
 settings.T3CHAT_LINK_SECRET = relay.T3CHAT_LINK_SECRET ?? "";
 settings.T3CHAT_URL = relay.T3CHAT_URL ?? "https://t3.chat";
+settings.TRANSCRIBE_OPENAI_API_KEY = relay.TRANSCRIBE_OPENAI_API_KEY ?? "";
+settings.TRANSCRIBE_OPENAI_BASE_URL = relay.TRANSCRIBE_OPENAI_BASE_URL ?? "https://api.openai.com/v1";
+settings.TRANSCRIBE_OPENAI_MODEL = relay.TRANSCRIBE_OPENAI_MODEL ?? "gpt-transcribe";
 writeFileSync(
   process.argv[2],
   Object.entries(settings).map(([key, value]) => `${key}=${JSON.stringify(value)}\n`).join(""),

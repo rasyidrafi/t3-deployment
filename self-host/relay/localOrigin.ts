@@ -13,11 +13,19 @@ import * as Redacted from "effect/Redacted";
 import * as Etag from "effect/http/Etag";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 
+import {
+  cloudSpeechLanguages,
+  decodeSpeechPcmRequestRaw,
+  effectiveSpeechLanguage,
+  encodeSpeechWav,
+  speechPcm16ToFloat32,
+} from "@t3tools/shared/speech";
 import { accountIds } from "./accountIds.ts";
 import * as AgentActivityRows from "./agentActivity/AgentActivityRows.ts";
 import * as DeliveryAttempts from "./agentActivity/DeliveryAttempts.ts";
@@ -51,6 +59,9 @@ const layerDb = Layer.effect(RelayDb.RelayDb, PgDrizzle.makeWithDefaults()).pipe
   Layer.provide(PgClient.layer({ url: Redacted.make(required("RELAY_DB_URL")) })),
 );
 const t3ChatSecret = process.env.T3CHAT_LINK_SECRET;
+const transcribeUrl = (process.env.TRANSCRIBE_OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "") + "/audio/transcriptions";
+const transcribeKey = process.env.TRANSCRIBE_OPENAI_API_KEY;
+const transcribeModel = process.env.TRANSCRIBE_OPENAI_MODEL ?? "gpt-transcribe";
 const configuration = RelayConfiguration.layer({
   relayIssuer: issuer.origin,
   apns: null,
@@ -83,6 +94,7 @@ const api = HttpApi.make("RelayApi")
       .add(RelayApi.groups.client.endpoints.listDevices)
       .add(RelayApi.groups.client.endpoints.listDevicesV2)
       .add(RelayApi.groups.client.endpoints.getT3ChatLink)
+      .add(RelayApi.groups.client.endpoints.transcribeSpeech)
       .middleware(RelayClientAuth),
   )
   .add(
@@ -108,7 +120,8 @@ const client = HttpApiBuilder.group(
       )
       .handle("listDevices", RelayHttpApi.listDevicesHandler(devices))
       .handle("listDevicesV2", RelayHttpApi.listDevicesV2Handler(devices))
-      .handle("getT3ChatLink", RelayHttpApi.getT3ChatLinkHandler(chat, tunnelLimits));
+      .handle("getT3ChatLink", RelayHttpApi.getT3ChatLinkHandler(chat, tunnelLimits))
+      .handleRaw("transcribeSpeech", ({ request }) => transcribeSpeech.pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request)));
   }),
 );
 const mobile = HttpApiBuilder.group(
@@ -123,6 +136,57 @@ const mobile = HttpApiBuilder.group(
     );
   }),
 );
+
+const transcribeSpeech = Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const body = new Uint8Array(yield* request.arrayBuffer.pipe(Effect.orDie));
+      const decoded = yield* Effect.try(() => decodeSpeechPcmRequestRaw(body)).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      if (!decoded || !transcribeKey)
+        return HttpServerResponse.empty({ status: decoded ? 503 : 400 });
+      const { audio, encoding, options } = decoded;
+      const language = effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
+      const form = new FormData();
+      form.set("model", transcribeModel);
+      if (language !== "auto") form.set("languages[]", language);
+      for (const term of [
+        ...(options.speechHints ?? []),
+        ...options.speechCustomWords.map(({ term }) => term),
+      ].slice(0, 100)) {
+        if (!/[<>\r\n]/.test(term)) form.append("keywords[]", term);
+      }
+      form.set(
+        "file",
+        new Blob(
+          [
+            encodeSpeechWav(
+              encoding === "pcm16"
+                ? { s16le: audio }
+                : new Float32Array(audio.buffer, audio.byteOffset, audio.byteLength / 4),
+            ),
+          ],
+          { type: "audio/wav" },
+        ),
+        "dictation.wav",
+      );
+      const response = yield* Effect.tryPromise(() =>
+        fetch(transcribeUrl, {
+          method: "POST",
+          headers: { authorization: `Bearer ${transcribeKey}` },
+          body: form,
+          signal: AbortSignal.timeout(120_000),
+          redirect: "error",
+        }),
+      ).pipe(Effect.catch(() => Effect.succeed(null)));
+      if (!response?.ok) return HttpServerResponse.empty({ status: 502 });
+      const result = (yield* Effect.tryPromise(() => response.json()).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      )) as { readonly text?: unknown } | null;
+      return HttpServerResponse.jsonUnsafe({
+        text: typeof result?.text === "string" ? result.text : "",
+      });
+    });
 
 // The original Cron Trigger still handles Cloudflare-dependent work. Check for
 // pending deletions or notices after finishing the database retention pass.
