@@ -1,5 +1,6 @@
 .env
 .upstream/
+/.pnpm-store/
 .upstream-prepare.*/
 relay.env
 tunnel.env
