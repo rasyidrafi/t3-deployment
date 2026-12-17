@@ -1,8 +1,16 @@
 diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
-index 2a6e969428..33aae8b0a8 100644
+index 2a6e969428..5cc58051ed 100644
 --- a/apps/web/src/components/settings/VoiceSettingsPanel.tsx
 +++ b/apps/web/src/components/settings/VoiceSettingsPanel.tsx
-@@ -1483,7 +1483,9 @@ export function VoiceSettingsPanel() {
+@@ -45,6 +45,7 @@ import {
+ import {
+   AudioLinesIcon,
+   CheckIcon,
++  CloudIcon,
+   DownloadIcon,
+   LanguagesIcon,
+   KeyRoundIcon,
+@@ -1483,7 +1484,9 @@ export function VoiceSettingsPanel() {
    const cloudChoices = cloudGroups.flatMap((group) => group.choices);
    const destinationValue = destination.device
      ? DEVICE
@@ -13,7 +21,7 @@ index 2a6e969428..33aae8b0a8 100644
        ? JSON.stringify(["cloud", destination.environmentId, destination.cloudProvider])
        : destination.environmentId
          ? JSON.stringify(["environment", destination.environmentId])
-@@ -1571,6 +1573,7 @@ export function VoiceSettingsPanel() {
+@@ -1571,6 +1574,7 @@ export function VoiceSettingsPanel() {
                    setPendingCloud(null);
                    const chosen = environmentChoices.find((choice) => choice.value === value);
                    if (value === OFF) chooseAudioDestination(null);
@@ -21,16 +29,16 @@ index 2a6e969428..33aae8b0a8 100644
                    else if (value === DEVICE) chooseAudioDestination({ kind: "device" });
                    else if (chosen)
                      chooseAudioDestination({
-@@ -1588,6 +1591,8 @@ export function VoiceSettingsPanel() {
+@@ -1588,6 +1592,8 @@ export function VoiceSettingsPanel() {
                      <span className="flex min-w-0 items-center gap-2">
                        {destination.device ? (
                          <LaptopIcon aria-hidden className="size-4" />
 +                      ) : destination.relay ? (
-+                        <CloudSpeechLogo provider="openai" />
++                        <CloudIcon aria-hidden className="size-4 shrink-0" />
                        ) : destination.cloudProvider ? (
                          <CloudSpeechLogo provider={destination.cloudProvider} />
                        ) : destination.environmentId ||
-@@ -1599,6 +1604,8 @@ export function VoiceSettingsPanel() {
+@@ -1599,6 +1605,8 @@ export function VoiceSettingsPanel() {
                        <span className="truncate">
                          {destination.device ? (
                            appleSpeechLabel
@@ -39,7 +47,7 @@ index 2a6e969428..33aae8b0a8 100644
                          ) : destination.cloudProvider ? (
                            <T>
                              <Var>{CLOUD_SPEECH_LABELS[destination.cloudProvider]}</Var>
-@@ -1641,6 +1648,17 @@ export function VoiceSettingsPanel() {
+@@ -1641,6 +1649,17 @@ export function VoiceSettingsPanel() {
                        </SelectItem>
                      </SelectGroup>
                    )}
@@ -49,8 +57,8 @@ index 2a6e969428..33aae8b0a8 100644
 +                    </SelectGroupLabel>
 +                    <SelectItem value="relay">
 +                      <span className="flex items-center gap-2">
-+                        <CloudSpeechLogo provider="openai" />
-+                        <T>OpenAI via T3 Connect</T>
++                        <CloudIcon aria-hidden className="size-4 shrink-0" />
++                        <T>Cloud via T3 Connect</T>
 +                      </span>
 +                    </SelectItem>
 +                  </SelectGroup>
@@ -239,7 +247,7 @@ index 26f5bc685a..108848fb9e 100644
  
  function mockPlatform(
 diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.ts b/apps/web/src/speech/useEnvironmentSpeechInput.ts
-index 30a58c3d75..c89eff911e 100644
+index 30a58c3d75..87f5abd38b 100644
 --- a/apps/web/src/speech/useEnvironmentSpeechInput.ts
 +++ b/apps/web/src/speech/useEnvironmentSpeechInput.ts
 @@ -154,8 +154,9 @@ export function useVoiceTranscriptionDestination() {
@@ -257,7 +265,7 @@ index 30a58c3d75..c89eff911e 100644
      ...(clientHost ? { clientHost: true } : {}),
      environmentId,
      ...(device ? { device: true, onDevice: appleSpeechAvailable } : {}),
-+    ...(relay ? { relay: true } : {}),
++    ...(relay ? { relay: true, relayTranscribe: true } : {}),
      ...(provider ? { cloudProvider: provider } : {}),
      ...(model ? { cloudModel: model } : {}),
      grantId: grant?.id ?? null,
@@ -280,12 +288,8 @@ index 30a58c3d75..c89eff911e 100644
    const cloudModel = destination.cloudModel;
    const draftCapabilities = useEnvironment(input.environmentId)?.serverConfig?.environment
      .capabilities;
-@@ -245,9 +250,10 @@ export function useEnvironmentSpeechInput(input: HookInput) {
-   const { session, destinationSession } = useRetainedVoiceInputSession({
-     prepared,
-     grantId,
--    onDevice,
-+    onDevice: onDevice || relayTranscribe === true,
+@@ -248,6 +253,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+     onDevice,
      cloudProvider,
      cloudModel,
 +    relayTranscribe,
@@ -310,7 +314,7 @@ index 30a58c3d75..c89eff911e 100644
            (cloudProvider !== undefined ||
              (status?.prepared === prepared && status.value?.supported !== false)));
 diff --git a/apps/web/src/speech/voiceInputSession.ts b/apps/web/src/speech/voiceInputSession.ts
-index a7cb8924cc..1d9f996eb1 100644
+index a7cb8924cc..01f62e954b 100644
 --- a/apps/web/src/speech/voiceInputSession.ts
 +++ b/apps/web/src/speech/voiceInputSession.ts
 @@ -101,6 +101,7 @@ type SessionKey = {
@@ -365,7 +369,8 @@ index a7cb8924cc..1d9f996eb1 100644
 -  const { cloudProvider, cloudModel } = input;
 +  const { cloudProvider, cloudModel, relayTranscribe } = input;
    const prepared = input.onDevice ? null : input.prepared;
-   const grantId = input.onDevice || prepared ? input.grantId : null;
+-  const grantId = input.onDevice || prepared ? input.grantId : null;
++  const grantId = input.onDevice || prepared || relayTranscribe ? input.grantId : null;
    const ready = grantId !== null || rawAudio === true;
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retains the shared recording session for this destination while mounted
    useEffect(() => {
